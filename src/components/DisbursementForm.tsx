@@ -13,6 +13,10 @@ import {
   FileText,
   AlertTriangle,
   Zap,
+  Users,
+  ChevronRight,
+  Coins,
+  QrCode,
 } from 'lucide-react';
 import { executeBkashDisbursement, validateBangladeshiMsisdn } from '../services/bkash/bkash.service';
 import { executeNagadDisbursement, generateNagadSignature, encryptNagadPayload, NAGAD_DEFAULT_CREDENTIALS } from '../services/nagad/nagad.service';
@@ -21,6 +25,7 @@ import { saveTransaction } from '../services/ledger/ledger.service';
 import { getMappedLabelForGateway } from '../services/gmail/labelManager.service';
 import { Transaction, PaymentGateway, GmailReceiptRequest } from '../types';
 import { SmartRetryPrompt } from './SmartRetryPrompt';
+import { TransactionQrModal } from './TransactionQrModal';
 import {
   classifyFailure,
   RetryDisbursementContext,
@@ -32,6 +37,9 @@ interface Props {
   userEmail?: string;
   isGmailConnected: boolean;
   lang?: 'en' | 'bn';
+  onOpenInvoice?: (tx: Transaction) => void;
+  onNavigateToBulk?: () => void;
+  onNavigateToWeb3?: () => void;
 }
 
 export const DisbursementForm: React.FC<Props> = ({
@@ -40,11 +48,15 @@ export const DisbursementForm: React.FC<Props> = ({
   userEmail,
   isGmailConnected,
   lang = 'en',
+  onOpenInvoice,
+  onNavigateToBulk,
+  onNavigateToWeb3,
 }) => {
   const [activeGateway, setActiveGateway] = useState<PaymentGateway>('BKASH');
   const [isProcessing, setIsProcessing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successTrx, setSuccessTrx] = useState<Transaction | null>(null);
+  const [qrModalTx, setQrModalTx] = useState<Transaction | null>(null);
 
   // Smart Retry State
   const [retryContext, setRetryContext] = useState<RetryDisbursementContext | null>(null);
@@ -437,6 +449,64 @@ export const DisbursementForm: React.FC<Props> = ({
 
   return (
     <div className="space-y-6">
+      {/* Bulk Payroll Shortcut Banner */}
+      {onNavigateToBulk && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-indigo-50/80 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800/60 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+              <Users className="w-4 h-4" />
+            </div>
+            <div>
+              <span className="font-bold text-slate-900 dark:text-white text-xs block">
+                {lang === 'bn' ? 'একসাথে একাধিক কর্মী বা ভেন্ডরকে পেআউট করতে চান?' : 'Need to disburse payments to multiple recipients at once?'}
+              </span>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'সিএসভি ফাইল আপলোড করে শত শত বিকাশ, নগদ ও স্ট্রাইপ পেমেন্ট একসাথে চালান'
+                  : 'Upload a CSV spreadsheet to disburse hundreds of salaries or vendor payments in one batch'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateToBulk}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition shadow-sm cursor-pointer text-xs shrink-0"
+          >
+            <span>{lang === 'bn' ? 'বাল্ক পেরোল (CSV) চালু করুন' : 'Launch Bulk Payroll'}</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Web3 Stablecoin Shortcut Banner */}
+      {onNavigateToWeb3 && (
+        <div className="p-3.5 sm:p-4 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 shadow-sm flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center shrink-0 shadow-sm">
+              <Coins className="w-4 h-4" />
+            </div>
+            <div>
+              <span className="font-bold text-slate-900 dark:text-white text-xs block">
+                {lang === 'bn' ? 'আন্তর্জাতিক কনট্রাক্টর বা ক্রিপ্টো ওয়ালেটে পেআউট করতে চান?' : 'Need to disburse in USDC/USDT to global crypto wallets?'}
+              </span>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {lang === 'bn'
+                  ? 'Polygon, Ethereum বা Arbitrum নেটওয়ার্কে ইন্সট্যান্ট স্টেবলকয়েন ট্রান্সফার ও সোয়াপ উইজেট'
+                  : 'Zero-slippage stablecoin settlement and embedded Stable.com swap widget'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onNavigateToWeb3}
+            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold transition shadow-sm cursor-pointer text-xs shrink-0"
+          >
+            <span>{lang === 'bn' ? 'ওয়েব৩ পেআউট হাব' : 'Launch Web3 Payout'}</span>
+            <ChevronRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Gateway Selector Cards with Brand-Specific Gradients */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         {/* bKash Card */}
@@ -833,17 +903,44 @@ export const DisbursementForm: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Success Banner */}
+        {/* Success Banner & Instant Invoice Actions */}
         {successTrx && (
-          <div className="mt-4 p-4 rounded-xl bg-emerald-950/60 border border-emerald-800 text-emerald-200 text-xs space-y-1">
-            <div className="flex items-center gap-2 font-bold text-emerald-300">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>
-                {lang === 'bn' ? 'ডিসবার্সমেন্ট সফলভাবে সম্পন্ন হয়েছে!' : 'Transaction Disbursed Successfully!'}
-              </span>
+          <div className="mt-4 p-4 rounded-xl bg-emerald-950/70 border border-emerald-800 text-emerald-200 text-xs space-y-2.5 animate-in fade-in">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-emerald-300">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                <span>
+                  {lang === 'bn' ? 'ডিসবার্সমেন্ট সফলভাবে সম্পন্ন হয়েছে!' : 'Transaction Disbursed Successfully!'}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setQrModalTx(successTrx)}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-bold transition shadow cursor-pointer text-xs"
+                >
+                  <QrCode className="w-3.5 h-3.5" />
+                  <span>{lang === 'bn' ? 'QR ভেরিফিকেশন কোড' : 'QR Verify Code'}</span>
+                </button>
+
+                {onOpenInvoice && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenInvoice(successTrx)}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition shadow cursor-pointer text-xs"
+                  >
+                    <FileText className="w-3.5 h-3.5" />
+                    <span>{lang === 'bn' ? 'অফিসিয়াল ইনভয়েস ও PDF' : 'Download Invoice PDF'}</span>
+                  </button>
+                )}
+              </div>
             </div>
-            <div className="font-mono text-[11px] text-emerald-400">
-              TrxID: {successTrx.trxId} &bull; Invoice: {successTrx.invoiceNo} &bull; Amount: {successTrx.amount} {successTrx.currency}
+
+            <div className="font-mono text-[11px] text-emerald-400/90 pt-1 border-t border-emerald-900/60 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <span>TrxID: <strong className="text-white">{successTrx.trxId}</strong></span>
+              <span>Invoice: <strong className="text-white">{successTrx.invoiceNo}</strong></span>
+              <span>Amount: <strong className="text-emerald-300">{successTrx.currency === 'BDT' ? '৳' : successTrx.currency} {successTrx.amount.toLocaleString()}</strong></span>
             </div>
           </div>
         )}
@@ -909,6 +1006,14 @@ export const DisbursementForm: React.FC<Props> = ({
           </button>
         </div>
       </form>
+
+      {/* Scannable QR Code Verification Modal */}
+      <TransactionQrModal
+        isOpen={!!qrModalTx}
+        onClose={() => setQrModalTx(null)}
+        transaction={qrModalTx}
+        lang={lang}
+      />
     </div>
   );
 };

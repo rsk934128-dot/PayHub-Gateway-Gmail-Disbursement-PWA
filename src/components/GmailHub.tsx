@@ -412,7 +412,14 @@ export const GmailHub: React.FC<Props> = ({
       <div className="p-6 rounded-2xl bg-gradient-to-r from-slate-900 via-indigo-950/40 to-slate-900 border border-slate-800 shadow-xl flex flex-col md:flex-row items-start md:items-center justify-between gap-5">
         <div className="flex items-center gap-4">
           {userPhoto ? (
-            <img src={userPhoto} alt={userName} className="w-14 h-14 rounded-2xl ring-2 ring-indigo-500/40" />
+            <img
+              src={userPhoto}
+              alt={userName || 'User'}
+              className="w-14 h-14 rounded-2xl ring-2 ring-indigo-500/40 object-cover"
+              onError={(e) => {
+                (e.currentTarget as HTMLElement).style.display = 'none';
+              }}
+            />
           ) : (
             <div className="w-14 h-14 rounded-2xl bg-indigo-600/20 border border-indigo-500/30 flex items-center justify-center text-indigo-400">
               <Mail className="w-7 h-7" />

@@ -4,12 +4,17 @@ import { Transaction } from '../types';
 import { buildReceiptHtml } from '../services/gmail/gmail.service';
 import { getMappedLabelForGateway } from '../services/gmail/labelManager.service';
 import { TransactionQrModal } from './TransactionQrModal';
+import { InvoiceReceiptModal } from './InvoiceReceiptModal';
 
 interface Props {
   transaction: Transaction | null;
   onClose: () => void;
   onRequestSendReceipt: (tx: Transaction) => void;
   lang?: 'en' | 'bn';
+  onOpenInvoice?: (tx: Transaction) => void;
+  userEmail?: string;
+  accessToken?: string | null;
+  onReceiptSent?: (trxId: string, messageId: string) => void;
 }
 
 export const TransactionDetailModal: React.FC<Props> = ({
@@ -17,10 +22,15 @@ export const TransactionDetailModal: React.FC<Props> = ({
   onClose,
   onRequestSendReceipt,
   lang = 'en',
+  onOpenInvoice,
+  userEmail,
+  accessToken,
+  onReceiptSent,
 }) => {
   const [copied, setCopied] = useState(false);
   const [showHtmlPreview, setShowHtmlPreview] = useState(false);
   const [isQrModalOpen, setIsQrModalOpen] = useState(false);
+  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
 
   if (!transaction) return null;
 
@@ -253,7 +263,21 @@ export const TransactionDetailModal: React.FC<Props> = ({
             <span>Audit Trail Verified</span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => {
+                if (onOpenInvoice) {
+                  onOpenInvoice(transaction);
+                } else {
+                  setIsInvoiceModalOpen(true);
+                }
+              }}
+              className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-300 hover:text-white transition cursor-pointer border border-emerald-500/40 shadow-sm"
+              title="Generate and Download official PDF Invoice"
+            >
+              <FileText className="w-3.5 h-3.5 text-emerald-400" />
+              <span>{lang === 'bn' ? 'ইনভয়েস PDF' : 'Invoice PDF'}</span>
+            </button>
             <button
               onClick={() => setIsQrModalOpen(true)}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-indigo-300 hover:text-white transition cursor-pointer border border-indigo-500/30"
@@ -285,6 +309,17 @@ export const TransactionDetailModal: React.FC<Props> = ({
         onClose={() => setIsQrModalOpen(false)}
         transaction={transaction}
         lang={lang}
+      />
+
+      {/* Official Invoice & PDF Receipt Generator Modal */}
+      <InvoiceReceiptModal
+        isOpen={isInvoiceModalOpen}
+        onClose={() => setIsInvoiceModalOpen(false)}
+        transaction={transaction}
+        lang={lang}
+        userEmail={userEmail}
+        accessToken={accessToken}
+        onReceiptSent={onReceiptSent}
       />
     </div>
   );

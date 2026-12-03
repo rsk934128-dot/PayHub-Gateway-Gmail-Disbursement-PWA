@@ -249,3 +249,34 @@ html.dark [class*="bg-slate-950"] {
   background-color: rgba(11, 16, 28, 0.95) !important;
   border-color: rgba(51, 65, 85, 0.5) !important;
 }
+
+/* ========================================================
+   PRINT STYLES FOR INVOICE & RECEIPT
+   ======================================================== */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #printable-invoice-paper,
+  #printable-invoice-paper * {
+    visibility: visible;
+  }
+  #printable-invoice-paper {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 20px !important;
+    box-shadow: none !important;
+    border: none !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+  }
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+}
+

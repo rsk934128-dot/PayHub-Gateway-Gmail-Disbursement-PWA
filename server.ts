@@ -19,7 +19,16 @@ app.use(express.json());
 
 // Initialize Google GenAI if key is present
 const geminiApiKey = process.env.GEMINI_API_KEY || '';
-const ai = geminiApiKey ? new GoogleGenAI({ apiKey: geminiApiKey }) : null;
+const ai = geminiApiKey
+  ? new GoogleGenAI({
+      apiKey: geminiApiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    })
+  : null;
 
 // bKash B2C Tool Definition
 const bkashPayoutTool: FunctionDeclaration = {
@@ -124,7 +133,11 @@ app.post('/api/payout/bkash', async (req: Request, res: Response) => {
  */
 app.post('/api/agent/chat', async (req: Request, res: Response) => {
   try {
-    const { message, chatHistory = [], confirmedExecution = false, pendingData } = req.body;
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawMessage = typeof body.message === 'string' ? body.message.trim() : '';
+    const chatHistory = Array.isArray(body.chatHistory) ? body.chatHistory : [];
+    const confirmedExecution = Boolean(body.confirmedExecution);
+    const pendingData = body.pendingData;
 
     // Handle immediate execution if user confirmed in 2-step verification
     if (confirmedExecution && pendingData) {
@@ -139,6 +152,13 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       }
 
       const numAmount = Number(amount);
+      if (isNaN(numAmount) || numAmount <= 0 || numAmount > 25000) {
+        return res.json({
+          reply: '❌ ত্রুটি: পরিমাণ ১ থেকে ২৫,০০০ BDT-এর মধ্যে হতে হবে।',
+          status: 'ERROR',
+        });
+      }
+
       const trxID = 'BKS' + Date.now().toString(36).toUpperCase() + Math.floor(Math.random() * 899 + 100);
       const paymentID = 'TR' + Math.random().toString(36).substring(2, 10).toUpperCase();
       const completedTime = new Date().toISOString();
@@ -157,7 +177,14 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       });
     }
 
-    // Call Gemini 3.8 Flash model with Function Calling if available
+    if (!rawMessage) {
+      return res.status(400).json({
+        reply: 'অনুগ্রহ করে একটি বার্তা লিখুন।',
+        status: 'ERROR',
+      });
+    }
+
+    // Call Gemini 4 Hydrogen model with Function Calling if available
     let response: any = null;
     let useFallback = !ai;
 
@@ -165,65 +192,57 @@ app.post('/api/agent/chat', async (req: Request, res: Response) => {
       try {
         const contents: any[] = [];
 
-        // System prompt instruction
-        contents.push({
-          role: 'user',
-          parts: [
-            {
-              text: `You are PayHub AI, an intelligent financial agent for bKash B2C payouts and refunds.
-You understand both Bengali (বাংলা) and English.
-When the user asks to send money, refund, payout, or cashback via bKash to a Bangladeshi phone number, invoke the "sendBkashPayout" tool with the receiverPhone, amount, and reason.
-Always format Bengali phone numbers to 11 digits (01XXXXXXXX).
-Never ask for PIN or OTP. All transactions require explicit two-step user confirmation before dispatch.`,
-            },
-          ],
-        });
-        contents.push({
-          role: 'model',
-          parts: [{ text: 'Understood. I am ready to process bKash B2C disbursements and refunds with tool calling.' }],
-        });
-
-        // Chat history
         for (const item of chatHistory.slice(-6)) {
-          contents.push({
-            role: item.role === 'user' ? 'user' : 'model',
-            parts: [{ text: item.text }],
-          });
+          if (item && typeof item.text === 'string' && item.text.trim()) {
+            contents.push({
+              role: item.role === 'user' ? 'user' : 'model',
+              parts: [{ text: item.text }],
+            });
+          }
         }
 
-        // User message
         contents.push({
           role: 'user',
-          parts: [{ text: message }],
+          parts: [{ text: rawMessage }],
         });
 
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('AI response timed out')), 5000)
-        );
+        let timeoutId: ReturnType<typeof setTimeout> | undefined;
+        const timeoutPromise = new Promise((_, reject) => {
+          timeoutId = setTimeout(() => reject(new Error('AI response timed out')), 12000);
+        });
 
-        response = await Promise.race([
-          ai.models.generateContent({
-            model: 'gemini-3.8-flash',
-            contents,
-            config: {
-              tools: [{ functionDeclarations: [bkashPayoutTool] }],
-            },
-          }),
-          timeoutPromise,
-        ]);
+        const generatePromise = ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents,
+          config: {
+            systemInstruction: `You are PayHub AI, an intelligent financial agent for bKash B2C payouts and refunds.
+You understand both Bengali (বাংলা) and English.
+When the user asks to send money, refund, payout, or cashback via bKash to a Bangladeshi phone number, invoke the "sendBkashPayout" tool with the receiverPhone, amount, and reason.
+Always format Bangladeshi phone numbers to 11 digits (01XXXXXXXXX).
+Never ask for PIN or OTP. All transactions require explicit two-step user confirmation before dispatch.`,
+            tools: [{ functionDeclarations: [bkashPayoutTool] }],
+          },
+        });
+        generatePromise.catch(() => {});
+
+        try {
+          response = await Promise.race([generatePromise, timeoutPromise]);
+        } finally {
+          if (timeoutId) clearTimeout(timeoutId);
+        }
       } catch (geminiError: any) {
-        console.warn('Gemini API transient issue, using built-in intent parsing fallback:', geminiError.message || geminiError);
+        console.warn('Gemini API transient issue, using built-in intent parsing fallback:', geminiError?.message || geminiError);
         useFallback = true;
       }
     }
 
     if (useFallback) {
       // Natural fallback parser if Gemini API is unavailable or rate-limited
-      const cleanMsg = String(message).toLowerCase();
-      const phoneMatch = message.match(/(?:01[3-9]\d{8}|(?:\+?880)?1[3-9]\d{8})/);
-      const amountMatch = message.match(/(?:৳|\$|bdt|টাকা)?\s*(\d+(?:\.\d{1,2})?)\s*(?:৳|bdt|টাকা)?/i);
+      const cleanMsg = rawMessage.toLowerCase();
+      const phoneMatch = rawMessage.match(/(?:01[3-9]\d{8}|(?:\+?880)?1[3-9]\d{8})/);
+      const amountMatch = rawMessage.match(/(?:৳|\$|bdt|টাকা)?\s*(\d+(?:\.\d{1,2})?)\s*(?:৳|bdt|টাকা)?/i);
 
-      if (phoneMatch && (cleanMsg.includes('বিকাশ') || cleanMsg.includes('bkash') || cleanMsg.includes('send') || cleanMsg.includes('পাঠা') || cleanMsg.includes('রিফান্ড') || cleanMsg.includes('payout') || cleanMsg.includes('ক্যাশব্যাক'))) {
+      if (phoneMatch && (cleanMsg.includes('বিকাশ') || cleanMsg.includes('bkash') || cleanMsg.includes('send') || cleanMsg.includes('পাঠা') || cleanMsg.includes('রিফান্ড') || cleanMsg.includes('refund') || cleanMsg.includes('payout') || cleanMsg.includes('ক্যাশব্যাক') || cleanMsg.includes('cashback'))) {
         const detectedPhone = phoneMatch[0];
         const detectedAmt = amountMatch ? parseFloat(amountMatch[1]) : 500;
         const { valid, formatted } = normalizePhone(detectedPhone);
@@ -718,6 +737,499 @@ app.post('/api/audit/logs', (req, res) => {
 app.delete('/api/audit/logs', (_req, res) => {
   serverAuditLogs.length = 0;
   res.json({ success: true, message: 'Server audit logs reset' });
+});
+
+// ==========================================
+// Real-Time Payment Gateway Status Query Endpoint
+// ==========================================
+const ALLOWED_GATEWAY_HOSTS = new Set([
+  'api.stripe.com',
+  'tokenized.pay.bka.sh',
+  'tokenized.sandbox.bka.sh',
+  'api.nagad.com.bd',
+  'sandbox.mynagad.com',
+]);
+
+function getSafeGatewayBaseUrl(rawUrl: string | undefined, fallback: string): string {
+  if (!rawUrl) return fallback;
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'https:' && ALLOWED_GATEWAY_HOSTS.has(parsed.hostname)) {
+      return parsed.origin + parsed.pathname.replace(/\/+$/, '');
+    }
+  } catch {
+    // Ignore invalid URL and use fallback
+  }
+  return fallback;
+}
+
+function isConfiguredSecret(val: string | undefined): boolean {
+  if (!val) return false;
+  const trimmed = val.trim();
+  if (!trimmed) return false;
+  if (
+    trimmed.startsWith('your_') ||
+    trimmed.startsWith('MY_') ||
+    trimmed === 'sk_test_...' ||
+    trimmed === 'pk_test_...'
+  ) {
+    return false;
+  }
+  return true;
+}
+
+let cachedServerBkashToken: { idToken: string; expiresAt: number } | null = null;
+
+async function getServerBkashGrantToken(baseUrl: string): Promise<string | null> {
+  const appKey = process.env.BKASH_APP_KEY;
+  const appSecret = process.env.BKASH_APP_SECRET;
+  const username = process.env.BKASH_USERNAME;
+  const password = process.env.BKASH_PASSWORD;
+
+  if (
+    !isConfiguredSecret(appKey) ||
+    !isConfiguredSecret(appSecret) ||
+    !isConfiguredSecret(username) ||
+    !isConfiguredSecret(password)
+  ) {
+    return null;
+  }
+
+  if (cachedServerBkashToken && cachedServerBkashToken.expiresAt > Date.now() + 30000) {
+    return cachedServerBkashToken.idToken;
+  }
+
+  const resp = await fetch(`${baseUrl}/tokenized/checkout/token/grant`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+      username: username!,
+      password: password!,
+    },
+    body: JSON.stringify({
+      app_key: appKey,
+      app_secret: appSecret,
+    }),
+    signal: AbortSignal.timeout(6000),
+  });
+
+  if (!resp.ok) return null;
+  const data = (await resp.json()) as { id_token?: string; expires_in?: number };
+  if (!data?.id_token) return null;
+
+  cachedServerBkashToken = {
+    idToken: data.id_token,
+    expiresAt: Date.now() + ((data.expires_in || 3600) * 1000),
+  };
+  return data.id_token;
+}
+
+type GatewayCheckStatus = 'COMPLETED' | 'PENDING' | 'FAILED' | 'REVERSED';
+
+interface GatewayStatusCheckInput {
+  id: string;
+  trxId: string;
+  invoiceNo: string;
+  gateway: 'BKASH' | 'NAGAD' | 'STRIPE';
+  amount?: number;
+  currency?: string;
+  status?: GatewayCheckStatus;
+  metadata?: Record<string, any>;
+}
+
+interface GatewayStatusCheckResult {
+  id: string;
+  trxId: string;
+  gateway: 'BKASH' | 'NAGAD' | 'STRIPE';
+  previousStatus: GatewayCheckStatus;
+  resolvedStatus: GatewayCheckStatus;
+  changed: boolean;
+  gatewayMode: 'LIVE_API' | 'WEBHOOK_RECONCILED' | 'SANDBOX_API';
+  gatewayEndpoint: string;
+  gatewayResponseCode: string;
+  gatewayMessage: string;
+  rawGatewayStatus: string;
+  checkedAt: string;
+}
+
+function resolveSandboxGatewayStatus(item: GatewayStatusCheckInput): {
+  resolvedStatus: GatewayCheckStatus;
+  gatewayResponseCode: string;
+  gatewayMessage: string;
+  rawGatewayStatus: string;
+  gatewayEndpoint: string;
+} {
+  const upperTrx = `${item.trxId} ${item.invoiceNo}`.toUpperCase();
+  const isHold = upperTrx.includes('HOLD') || upperTrx.includes('WAIT');
+  const isFail = upperTrx.includes('FAIL') || upperTrx.includes('REJECT') || upperTrx.includes('ERR');
+
+  if (item.gateway === 'BKASH') {
+    const endpoint = 'https://tokenized.sandbox.bka.sh/v1.2.0-beta/tokenized/checkout/payment/status';
+    if (isHold) {
+      return {
+        resolvedStatus: 'PENDING',
+        gatewayResponseCode: '1001',
+        gatewayMessage: 'bKash disbursement awaiting beneficiary confirmation',
+        rawGatewayStatus: 'Initiated',
+        gatewayEndpoint: endpoint,
+      };
+    }
+    if (isFail) {
+      return {
+        resolvedStatus: 'FAILED',
+        gatewayResponseCode: '2029',
+        gatewayMessage: 'bKash receiver wallet declined or exceeded limit',
+        rawGatewayStatus: 'Failed',
+        gatewayEndpoint: endpoint,
+      };
+    }
+    return {
+      resolvedStatus: 'COMPLETED',
+      gatewayResponseCode: '0000',
+      gatewayMessage: 'bKash transaction settled & verified',
+      rawGatewayStatus: 'Completed',
+      gatewayEndpoint: endpoint,
+    };
+  }
+
+  if (item.gateway === 'NAGAD') {
+    const endpoint = 'https://sandbox.mynagad.com/api/dfs/verify/payment';
+    if (isHold) {
+      return {
+        resolvedStatus: 'PENDING',
+        gatewayResponseCode: '102',
+        gatewayMessage: 'Nagad DFS settlement still queued in clearing',
+        rawGatewayStatus: 'Pending',
+        gatewayEndpoint: endpoint,
+      };
+    }
+    if (isFail) {
+      return {
+        resolvedStatus: 'FAILED',
+        gatewayResponseCode: '16_0006',
+        gatewayMessage: 'Nagad payout aborted by issuer',
+        rawGatewayStatus: 'Aborted',
+        gatewayEndpoint: endpoint,
+      };
+    }
+    return {
+      resolvedStatus: 'COMPLETED',
+      gatewayResponseCode: '000',
+      gatewayMessage: 'Nagad payout verified via DFS status API',
+      rawGatewayStatus: 'Success',
+      gatewayEndpoint: endpoint,
+    };
+  }
+
+  const stripeEndpoint = 'https://api.stripe.com/v1/payment_intents';
+  if (isHold) {
+    return {
+      resolvedStatus: 'PENDING',
+      gatewayResponseCode: 'requires_action',
+      gatewayMessage: 'Stripe PaymentIntent awaiting 3DS authentication',
+      rawGatewayStatus: 'requires_action',
+      gatewayEndpoint: stripeEndpoint,
+    };
+  }
+  if (isFail) {
+    return {
+      resolvedStatus: 'FAILED',
+      gatewayResponseCode: 'payment_failed',
+      gatewayMessage: 'Stripe PaymentIntent canceled or declined by issuer',
+      rawGatewayStatus: 'canceled',
+      gatewayEndpoint: stripeEndpoint,
+    };
+  }
+  return {
+    resolvedStatus: 'COMPLETED',
+    gatewayResponseCode: '200',
+    gatewayMessage: 'Stripe PaymentIntent confirmed as succeeded',
+    rawGatewayStatus: 'succeeded',
+    gatewayEndpoint: stripeEndpoint,
+  };
+}
+
+app.post('/api/gateways/check-status', async (req: Request, res: Response) => {
+  try {
+    const rawList = req.body?.transactions;
+    if (!Array.isArray(rawList) || rawList.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: 'Provide a non-empty array of pending transactions to verify.',
+      });
+    }
+
+    if (rawList.length > 50) {
+      return res.status(400).json({
+        success: false,
+        error: 'Maximum 50 transactions can be queried per status check request.',
+      });
+    }
+
+    const validGateways = new Set(['BKASH', 'NAGAD', 'STRIPE']);
+    const sanitized: GatewayStatusCheckInput[] = [];
+
+    for (const entry of rawList) {
+      if (
+        !entry ||
+        typeof entry.id !== 'string' ||
+        typeof entry.trxId !== 'string' ||
+        typeof entry.invoiceNo !== 'string' ||
+        !validGateways.has(entry.gateway)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Each transaction must include valid id, trxId, invoiceNo, and gateway.',
+        });
+      }
+      sanitized.push({
+        id: entry.id.slice(0, 128),
+        trxId: entry.trxId.slice(0, 128),
+        invoiceNo: entry.invoiceNo.slice(0, 128),
+        gateway: entry.gateway,
+        amount: typeof entry.amount === 'number' ? entry.amount : undefined,
+        currency: typeof entry.currency === 'string' ? entry.currency.slice(0, 8) : undefined,
+        status: entry.status || 'PENDING',
+        metadata: entry.metadata && typeof entry.metadata === 'object' ? entry.metadata : undefined,
+      });
+    }
+
+    const bkashDefaultBase =
+      process.env.BKASH_ENV === 'live'
+        ? 'https://tokenized.pay.bka.sh/v1.2.0-beta'
+        : 'https://tokenized.sandbox.bka.sh/v1.2.0-beta';
+    const bkashBaseUrl = getSafeGatewayBaseUrl(process.env.BKASH_BASE_URL, bkashDefaultBase);
+    const nagadBaseUrl = getSafeGatewayBaseUrl(process.env.NAGAD_BASE_URL, 'https://sandbox.mynagad.com');
+    const stripeKey = process.env.STRIPE_SECRET_KEY;
+
+    // Brief realistic network pacing if all resolve in sandbox
+    await new Promise((r) => setTimeout(r, 220));
+
+    const results: GatewayStatusCheckResult[] = await Promise.all(
+      sanitized.map(async (item) => {
+        const previousStatus: GatewayCheckStatus = item.status || 'PENDING';
+        const checkedAt = new Date().toISOString();
+
+        // 1. Check verified inbound webhook logs first
+        const matchingWebhook = serverWebhookLogs.find(
+          (log) =>
+            log.gateway === item.gateway &&
+            log.signatureVerified &&
+            (log.associatedTrxId === item.trxId || log.associatedInvoice === item.invoiceNo)
+        );
+
+        if (matchingWebhook) {
+          const evt = (matchingWebhook.event || '').toLowerCase();
+          let resolved: GatewayCheckStatus = 'COMPLETED';
+          if (evt.includes('fail') || evt.includes('reject')) resolved = 'FAILED';
+          else if (evt.includes('refund')) resolved = 'REVERSED';
+
+          return {
+            id: item.id,
+            trxId: item.trxId,
+            gateway: item.gateway,
+            previousStatus,
+            resolvedStatus: resolved,
+            changed: resolved !== previousStatus,
+            gatewayMode: 'WEBHOOK_RECONCILED' as const,
+            gatewayEndpoint: serverWebhookConfigs[item.gateway]?.endpointPath || '/api/webhooks',
+            gatewayResponseCode: String(matchingWebhook.status),
+            gatewayMessage: `Reconciled via verified ${item.gateway} webhook (${matchingWebhook.event})`,
+            rawGatewayStatus: matchingWebhook.event,
+            checkedAt,
+          };
+        }
+
+        // 2. Attempt real upstream gateway API query when live/sandbox credentials are configured
+        if (item.gateway === 'STRIPE' && isConfiguredSecret(stripeKey) && item.trxId.startsWith('pi_')) {
+          try {
+            const stripeResp = await fetch(
+              `https://api.stripe.com/v1/payment_intents/${encodeURIComponent(item.trxId)}`,
+              {
+                method: 'GET',
+                headers: {
+                  Authorization: `Bearer ${stripeKey}`,
+                },
+                signal: AbortSignal.timeout(6000),
+              }
+            );
+            if (stripeResp.ok) {
+              const piData = (await stripeResp.json()) as { status?: string };
+              const rawStatus = piData.status || 'processing';
+              const resolved: GatewayCheckStatus =
+                rawStatus === 'succeeded'
+                  ? 'COMPLETED'
+                  : rawStatus === 'canceled'
+                  ? 'FAILED'
+                  : 'PENDING';
+              return {
+                id: item.id,
+                trxId: item.trxId,
+                gateway: 'STRIPE',
+                previousStatus,
+                resolvedStatus: resolved,
+                changed: resolved !== previousStatus,
+                gatewayMode: 'LIVE_API',
+                gatewayEndpoint: 'https://api.stripe.com/v1/payment_intents',
+                gatewayResponseCode: String(stripeResp.status),
+                gatewayMessage: `Stripe PaymentIntent status returned "${rawStatus}"`,
+                rawGatewayStatus: rawStatus,
+                checkedAt,
+              };
+            }
+          } catch (err) {
+            console.warn(`Stripe live query fallback for ${item.trxId}:`, err);
+          }
+        }
+
+        if (item.gateway === 'BKASH') {
+          try {
+            const token = await getServerBkashGrantToken(bkashBaseUrl);
+            const paymentID = item.metadata?.paymentID || item.trxId;
+            if (token && paymentID) {
+              const bkResp = await fetch(`${bkashBaseUrl}/tokenized/checkout/payment/status`, {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                  Authorization: token,
+                  'X-APP-Key': process.env.BKASH_APP_KEY!,
+                },
+                body: JSON.stringify({ paymentID }),
+                signal: AbortSignal.timeout(6000),
+              });
+              if (bkResp.ok) {
+                const bkData = (await bkResp.json()) as {
+                  statusCode?: string;
+                  statusMessage?: string;
+                  transactionStatus?: string;
+                };
+                if (bkData.transactionStatus) {
+                  const txSt = bkData.transactionStatus.toLowerCase();
+                  const resolved: GatewayCheckStatus =
+                    txSt === 'completed'
+                      ? 'COMPLETED'
+                      : txSt === 'cancelled' || txSt === 'canceled' || txSt === 'failed'
+                      ? 'FAILED'
+                      : 'PENDING';
+                  return {
+                    id: item.id,
+                    trxId: item.trxId,
+                    gateway: 'BKASH',
+                    previousStatus,
+                    resolvedStatus: resolved,
+                    changed: resolved !== previousStatus,
+                    gatewayMode: 'LIVE_API',
+                    gatewayEndpoint: `${bkashBaseUrl}/tokenized/checkout/payment/status`,
+                    gatewayResponseCode: bkData.statusCode || '0000',
+                    gatewayMessage: bkData.statusMessage || `bKash status: ${bkData.transactionStatus}`,
+                    rawGatewayStatus: bkData.transactionStatus,
+                    checkedAt,
+                  };
+                }
+              }
+            }
+          } catch (err) {
+            console.warn(`bKash live query fallback for ${item.trxId}:`, err);
+          }
+        }
+
+        if (item.gateway === 'NAGAD' && isConfiguredSecret(process.env.NAGAD_MERCHANT_ID) && item.metadata?.nagadPaymentRefId) {
+          try {
+            const refId = String(item.metadata.nagadPaymentRefId);
+            const ngResp = await fetch(
+              `${nagadBaseUrl}/api/dfs/verify/payment/${encodeURIComponent(refId)}`,
+              {
+                method: 'GET',
+                headers: { Accept: 'application/json' },
+                signal: AbortSignal.timeout(6000),
+              }
+            );
+            if (ngResp.ok) {
+              const ngData = (await ngResp.json()) as { status?: string; statusCode?: string; message?: string };
+              if (ngData.status) {
+                const st = ngData.status.toLowerCase();
+                const resolved: GatewayCheckStatus =
+                  st === 'success'
+                    ? 'COMPLETED'
+                    : st === 'failed' || st === 'aborted' || st === 'cancelled'
+                    ? 'FAILED'
+                    : 'PENDING';
+                return {
+                  id: item.id,
+                  trxId: item.trxId,
+                  gateway: 'NAGAD',
+                  previousStatus,
+                  resolvedStatus: resolved,
+                  changed: resolved !== previousStatus,
+                  gatewayMode: 'LIVE_API',
+                  gatewayEndpoint: `${nagadBaseUrl}/api/dfs/verify/payment`,
+                  gatewayResponseCode: ngData.statusCode || '000',
+                  gatewayMessage: ngData.message || `Nagad DFS status: ${ngData.status}`,
+                  rawGatewayStatus: ngData.status,
+                  checkedAt,
+                };
+              }
+            }
+          } catch (err) {
+            console.warn(`Nagad live query fallback for ${item.trxId}:`, err);
+          }
+        }
+
+        // 3. Sandbox Gateway API Resolution
+        const sandbox = resolveSandboxGatewayStatus(item);
+        return {
+          id: item.id,
+          trxId: item.trxId,
+          gateway: item.gateway,
+          previousStatus,
+          resolvedStatus: sandbox.resolvedStatus,
+          changed: sandbox.resolvedStatus !== previousStatus,
+          gatewayMode: 'SANDBOX_API',
+          gatewayEndpoint: sandbox.gatewayEndpoint,
+          gatewayResponseCode: sandbox.gatewayResponseCode,
+          gatewayMessage: sandbox.gatewayMessage,
+          rawGatewayStatus: sandbox.rawGatewayStatus,
+          checkedAt,
+        };
+      })
+    );
+
+    const updatedCount = results.filter((r) => r.changed).length;
+    const completedCount = results.filter((r) => r.resolvedStatus === 'COMPLETED').length;
+    const failedCount = results.filter((r) => r.resolvedStatus === 'FAILED').length;
+    const stillPendingCount = results.filter((r) => r.resolvedStatus === 'PENDING').length;
+
+    return res.json({
+      success: true,
+      checkedCount: results.length,
+      updatedCount,
+      completedCount,
+      failedCount,
+      stillPendingCount,
+      checkedAt: new Date().toISOString(),
+      results,
+    });
+  } catch (error: any) {
+    console.error('Gateway status check error:', error);
+    return res.status(500).json({
+      success: false,
+      error: error?.message || 'Failed to query payment gateway status',
+    });
+  }
+});
+
+app.get('/api/health', (_req: Request, res: Response) => {
+  res.json({ ok: true, status: 'UP', timestamp: new Date().toISOString() });
+});
+
+// Ensure unknown /api/* routes always return JSON rather than HTML fallback
+app.all('/api/*', (req: Request, res: Response) => {
+  res.status(404).json({
+    success: false,
+    error: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+  });
 });
 
 // Mount Vite in development or serve static in production

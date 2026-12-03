@@ -18,6 +18,9 @@ import {
   LayoutDashboard,
   Sun,
   Moon,
+  Users,
+  Coins,
+  QrCode,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
 import { initAuth, googleSignIn, logoutGoogle, getAccessToken } from './services/gmail/auth';
@@ -26,12 +29,16 @@ import { getTransactions, updateTransaction, saveTransaction } from './services/
 import { Transaction, GmailReceiptRequest } from './types';
 import { getMappedLabelForGateway } from './services/gmail/labelManager.service';
 import { recordAuditEvent } from './services/audit/audit.service';
+import { parseVerificationFromUrl } from './services/qr/verification.service';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { OfflineIndicator } from './hooks/useOnlineStatus';
 import { DashboardSummary } from './components/DashboardSummary';
 import { DisbursementForm } from './components/DisbursementForm';
+import { BulkDisbursement } from './components/BulkDisbursement';
+import { Web3PayoutHub } from './components/Web3PayoutHub';
 import { AiAgentChat } from './components/AiAgentChat';
 import { TransactionLedger } from './components/TransactionLedger';
+import { TransactionVerificationView } from './components/TransactionVerificationView';
 import { WebhookManager } from './components/WebhookManager';
 import { AuditLogView } from './components/AuditLogView';
 import { GmailHub } from './components/GmailHub';
@@ -39,8 +46,9 @@ import { ApiSandbox } from './components/ApiSandbox';
 import { SecurityCryptoView } from './components/SecurityCryptoView';
 import { GmailConfirmModal } from './components/GmailConfirmModal';
 import { TransactionDetailModal } from './components/TransactionDetailModal';
+import { InvoiceReceiptModal } from './components/InvoiceReceiptModal';
 
-type NavTab = 'dashboard' | 'disbursement' | 'agent' | 'ledger' | 'webhooks' | 'audit' | 'gmail' | 'sandbox' | 'security';
+type NavTab = 'dashboard' | 'disbursement' | 'bulk' | 'web3' | 'agent' | 'ledger' | 'verify' | 'webhooks' | 'audit' | 'gmail' | 'sandbox' | 'security';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
@@ -78,6 +86,12 @@ export default function App() {
   // Transactions Ledger State
   const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [selectedTransaction, setSelectedTransaction] = useState<Transaction | null>(null);
+  const [invoiceTransaction, setInvoiceTransaction] = useState<Transaction | null>(null);
+  const [verifyPayload, setVerifyPayload] = useState<{
+    transaction: Transaction;
+    verificationSig?: string;
+    source: 'URL_PARAMS' | 'JSON_PAYLOAD' | 'LEDGER_LOOKUP' | 'MANUAL';
+  } | null>(null);
 
   // Gmail Confirmation Modal (Required for Workspace Mutating Operations)
   const [isConfirmModalOpen, setIsConfirmModalOpen] = useState(false);
@@ -85,38 +99,88 @@ export default function App() {
   const [isSendingReceipt, setIsSendingReceipt] = useState(false);
   const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
 
-  // Load transactions and init Firebase auth listener on mount
+  // Load transactions, handle QR scan verification URLs, and init Firebase auth listener on mount
   useEffect(() => {
     const loadedTx = getTransactions();
     setTransactions(loadedTx);
 
-    // If opened via mobile QR scan (/?view=receipt&trx=...)
+    // If opened via mobile QR scan or verification link (?view=verify&trx=... or ?view=receipt&trx=...)
     try {
       const searchParams = new URLSearchParams(window.location.search);
-      if (searchParams.get('view') === 'receipt') {
+      const isInvoiceView = searchParams.get('verify') === 'invoice';
+
+      if (isInvoiceView) {
         const trx = searchParams.get('trx');
         const existing = loadedTx.find((t) => t.trxId === trx);
-        if (existing) {
-          setSelectedTransaction(existing);
-        } else if (trx) {
-          setSelectedTransaction({
-            id: 'tx_scanned_' + trx,
-            trxId: trx,
-            invoiceNo: searchParams.get('inv') || 'INV-SCANNED',
-            gateway: (searchParams.get('gw') || 'BKASH') as any,
-            type: 'DISBURSEMENT',
-            amount: Number(searchParams.get('amt') || '0'),
-            currency: (searchParams.get('cur') || 'BDT') as any,
-            receiver: searchParams.get('rec') || 'Beneficiary Account',
-            sender: 'PayHub Merchant Pool',
-            status: (searchParams.get('status') || 'COMPLETED') as any,
-            createdAt: searchParams.get('dt') || new Date().toISOString(),
-            idempotencyKey: 'scanned_idemp_' + trx,
-            gmailReceiptSent: false,
+        const resolvedTx: Transaction = existing || {
+          id: 'tx_scanned_' + (trx || 'sample'),
+          trxId: trx || 'TRX-SAMPLE',
+          invoiceNo: searchParams.get('inv') || 'INV-SCANNED',
+          gateway: (searchParams.get('gw') || 'BKASH') as any,
+          type: 'DISBURSEMENT',
+          amount: Number(searchParams.get('amt') || '0'),
+          currency: (searchParams.get('cur') || 'BDT') as any,
+          receiver: searchParams.get('rec') || 'Beneficiary Account',
+          sender: 'PayHub Merchant Pool',
+          status: (searchParams.get('status') || 'COMPLETED') as any,
+          createdAt: searchParams.get('dt') || new Date().toISOString(),
+          idempotencyKey: 'scanned_idemp_' + (trx || 'sample'),
+          gmailReceiptSent: false,
+        };
+        setInvoiceTransaction(resolvedTx);
+      } else {
+        const parsedVerify = parseVerificationFromUrl(window.location.search, loadedTx);
+        if (parsedVerify) {
+          setVerifyPayload({
+            transaction: parsedVerify.transaction,
+            verificationSig: parsedVerify.verificationCode,
+            source: parsedVerify.source,
           });
+          setActiveTab('verify');
         }
       }
     } catch {}
+
+    const handleOpenVerifyEvent = (evt: Event) => {
+      const customEvt = evt as CustomEvent<{ transaction: Transaction; url?: string }>;
+      const detail = customEvt.detail;
+      if (!detail?.transaction) return;
+
+      if (detail.url) {
+        try {
+          const parsedUrl = new URL(detail.url);
+          window.history.pushState({}, '', `${parsedUrl.pathname}${parsedUrl.search}`);
+          const parsed = parseVerificationFromUrl(parsedUrl.search, getTransactions());
+          if (parsed) {
+            setVerifyPayload({
+              transaction: parsed.transaction,
+              verificationSig: parsed.verificationCode,
+              source: 'URL_PARAMS',
+            });
+          } else {
+            setVerifyPayload({
+              transaction: detail.transaction,
+              source: 'URL_PARAMS',
+            });
+          }
+        } catch {
+          setVerifyPayload({
+            transaction: detail.transaction,
+            source: 'URL_PARAMS',
+          });
+        }
+      } else {
+        setVerifyPayload({
+          transaction: detail.transaction,
+          source: 'LEDGER_LOOKUP',
+        });
+      }
+
+      setSelectedTransaction(null);
+      setActiveTab('verify');
+    };
+
+    window.addEventListener('payhub:open-verify', handleOpenVerifyEvent);
 
     const unsubscribe = initAuth(
       (authedUser, token) => {
@@ -129,7 +193,10 @@ export default function App() {
       }
     );
 
-    return () => unsubscribe();
+    return () => {
+      window.removeEventListener('payhub:open-verify', handleOpenVerifyEvent);
+      unsubscribe();
+    };
   }, []);
 
   const showToast = (text: string, type: 'success' | 'error' = 'success') => {
@@ -372,6 +439,25 @@ export default function App() {
             </button>
 
             <button
+              onClick={() => setActiveTab('bulk')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer ${getTabClass('bulk')}`}
+            >
+              <Users className="w-3.5 h-3.5 text-indigo-500" />
+              <span>{lang === 'bn' ? 'বাল্ক পেরোল (CSV)' : 'Bulk Payroll (CSV)'}</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('web3')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer relative ${getTabClass('web3')}`}
+            >
+              <Coins className="w-3.5 h-3.5 text-amber-500" />
+              <span>{lang === 'bn' ? 'ওয়েব৩ পেআউট (Crypto)' : 'Web3 Payout (Crypto)'}</span>
+              <span className="text-[9px] bg-amber-500/20 text-amber-600 dark:text-amber-300 border border-amber-500/30 px-1 py-0.2 rounded font-mono">
+                USDC
+              </span>
+            </button>
+
+            <button
               onClick={() => setActiveTab('agent')}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer relative ${getTabClass(
                 'agent',
@@ -391,6 +477,14 @@ export default function App() {
             >
               <BookOpen className="w-3.5 h-3.5" />
               <span>{lang === 'bn' ? 'লেনদেন লেজার' : 'Ledger'}</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab('verify')}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition cursor-pointer ${getTabClass('verify')}`}
+            >
+              <QrCode className="w-3.5 h-3.5 text-cyan-500" />
+              <span>{lang === 'bn' ? 'QR যাচাই' : 'Verify QR'}</span>
             </button>
 
             <button
@@ -547,6 +641,36 @@ export default function App() {
             <span>Payout</span>
           </button>
           <button
+            onClick={() => setActiveTab('bulk')}
+            className={`flex flex-col items-center gap-1 ${
+              activeTab === 'bulk'
+                ? theme === 'light'
+                  ? 'text-indigo-600 font-bold'
+                  : 'text-indigo-400 font-bold'
+                : theme === 'light'
+                ? 'text-slate-500 hover:text-slate-800'
+                : 'text-slate-400'
+            }`}
+          >
+            <Users className="w-4 h-4 text-indigo-500" />
+            <span>Bulk CSV</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('web3')}
+            className={`flex flex-col items-center gap-1 ${
+              activeTab === 'web3'
+                ? theme === 'light'
+                  ? 'text-indigo-600 font-bold'
+                  : 'text-indigo-400 font-bold'
+                : theme === 'light'
+                ? 'text-slate-500 hover:text-slate-800'
+                : 'text-slate-400'
+            }`}
+          >
+            <Coins className="w-4 h-4 text-amber-500" />
+            <span>Web3</span>
+          </button>
+          <button
             onClick={() => setActiveTab('agent')}
             className={`flex flex-col items-center gap-1 ${
               activeTab === 'agent'
@@ -573,6 +697,21 @@ export default function App() {
           >
             <BookOpen className="w-4 h-4" />
             <span>Ledger</span>
+          </button>
+          <button
+            onClick={() => setActiveTab('verify')}
+            className={`flex flex-col items-center gap-1 ${
+              activeTab === 'verify'
+                ? theme === 'light'
+                  ? 'text-indigo-600 font-bold'
+                  : 'text-indigo-400 font-bold'
+                : theme === 'light'
+                ? 'text-slate-500 hover:text-slate-800'
+                : 'text-slate-400'
+            }`}
+          >
+            <QrCode className="w-4 h-4 text-cyan-500" />
+            <span>Verify QR</span>
           </button>
           <button
             onClick={() => setActiveTab('webhooks')}
@@ -671,6 +810,38 @@ export default function App() {
             userEmail={user?.email || undefined}
             isGmailConnected={!!accessToken}
             lang={lang}
+            onOpenInvoice={(tx) => setInvoiceTransaction(tx)}
+            onNavigateToBulk={() => setActiveTab('bulk')}
+            onNavigateToWeb3={() => setActiveTab('web3')}
+          />
+        )}
+
+        {activeTab === 'bulk' && (
+          <BulkDisbursement
+            onBatchCompleted={() => {
+              setTransactions(getTransactions());
+              showToast(
+                lang === 'bn'
+                  ? 'বাল্ক পেরোল ডিসবার্সমেন্ট সফলভাবে সম্পন্ন হয়েছে!'
+                  : 'Bulk payroll batch executed successfully!',
+                'success'
+              );
+            }}
+            onNavigateToLedger={() => setActiveTab('ledger')}
+            onOpenInvoice={(tx: Transaction) => setInvoiceTransaction(tx)}
+            userEmail={user?.email || undefined}
+            lang={lang}
+            theme={theme}
+          />
+        )}
+
+        {activeTab === 'web3' && (
+          <Web3PayoutHub
+            onTransactionCreated={handleTransactionCreated}
+            onOpenInvoice={(tx: Transaction) => setInvoiceTransaction(tx)}
+            userEmail={user?.email || undefined}
+            lang={lang}
+            theme={theme}
           />
         )}
 
@@ -701,6 +872,28 @@ export default function App() {
             }
             onRefresh={() => setTransactions(getTransactions())}
             lang={lang}
+            onOpenInvoice={(tx: Transaction) => setInvoiceTransaction(tx)}
+            userEmail={user?.email || undefined}
+            accessToken={accessToken}
+          />
+        )}
+
+        {activeTab === 'verify' && (
+          <TransactionVerificationView
+            initialTransaction={verifyPayload?.transaction || null}
+            initialVerificationSig={verifyPayload?.verificationSig}
+            initialSource={verifyPayload?.source}
+            transactions={transactions}
+            onOpenInvoice={(tx: Transaction) => setInvoiceTransaction(tx)}
+            onViewDetails={(tx: Transaction) => setSelectedTransaction(tx)}
+            onClearUrlParams={() => {
+              setVerifyPayload(null);
+              try {
+                window.history.replaceState({}, '', window.location.pathname);
+              } catch {}
+            }}
+            lang={lang}
+            theme={theme}
           />
         )}
 
@@ -759,6 +952,37 @@ export default function App() {
           });
         }}
         lang={lang}
+        onOpenInvoice={(tx: Transaction) => setInvoiceTransaction(tx)}
+        userEmail={user?.email || undefined}
+        accessToken={accessToken}
+        onReceiptSent={(trxId: string, msgId: string) => {
+          setTransactions(getTransactions());
+          showToast(
+            lang === 'bn'
+              ? 'জিমেইলে ইনভয়েস সফলভাবে পাঠানো হয়েছে!'
+              : 'Invoice dispatched to Gmail!',
+            'success'
+          );
+        }}
+      />
+
+      {/* Global Official Invoice & PDF Receipt Generator Modal */}
+      <InvoiceReceiptModal
+        isOpen={!!invoiceTransaction}
+        onClose={() => setInvoiceTransaction(null)}
+        transaction={invoiceTransaction}
+        lang={lang}
+        userEmail={user?.email || undefined}
+        accessToken={accessToken}
+        onReceiptSent={(trxId: string, msgId: string) => {
+          setTransactions(getTransactions());
+          showToast(
+            lang === 'bn'
+              ? 'জিমেইলে ইনভয়েস সফলভাবে পাঠানো হয়েছে!'
+              : 'Invoice successfully dispatched to Gmail!',
+            'success'
+          );
+        }}
       />
 
       {/* Footer */}

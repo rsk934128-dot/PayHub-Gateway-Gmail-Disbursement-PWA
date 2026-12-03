@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import QRCode from 'qrcode';
 import {
   X,
@@ -9,20 +9,23 @@ import {
   Check,
   Printer,
   ShieldCheck,
-  ExternalLink,
   Smartphone,
   Eye,
   CheckCircle2,
-  Lock,
-  Layers,
-  Sparkles,
+  ArrowUpRight,
+  ScanLine,
 } from 'lucide-react';
 import { Transaction } from '../types';
+import {
+  buildVerificationUrl,
+  computeVerificationDigest,
+} from '../services/qr/verification.service';
 
 interface Props {
   transaction: Transaction | null;
   isOpen: boolean;
   onClose: () => void;
+  onOpenVerificationView?: (tx: Transaction, verificationUrl: string) => void;
   lang?: 'en' | 'bn';
 }
 
@@ -32,6 +35,7 @@ export const TransactionQrModal: React.FC<Props> = ({
   transaction,
   isOpen,
   onClose,
+  onOpenVerificationView,
   lang = 'en',
 }) => {
   const [qrFormat, setQrFormat] = useState<QrFormat>('URL');
@@ -40,50 +44,55 @@ export const TransactionQrModal: React.FC<Props> = ({
   const [activeTab, setActiveTab] = useState<'qr' | 'preview'>('qr');
   const receiptCardRef = useRef<HTMLDivElement>(null);
 
-  if (!isOpen || !transaction) return null;
+  const verificationUrl = useMemo(() => {
+    if (!transaction) return '';
+    return buildVerificationUrl(transaction);
+  }, [transaction]);
 
-  const originUrl = typeof window !== 'undefined' ? window.location.origin : 'https://payhub.internal';
+  const verificationDigest = useMemo(() => {
+    if (!transaction) return '';
+    return computeVerificationDigest(transaction);
+  }, [transaction]);
 
-  // Build the shareable verification URL
-  const verificationUrl = `${originUrl}/?view=receipt&trx=${encodeURIComponent(
-    transaction.trxId
-  )}&inv=${encodeURIComponent(transaction.invoiceNo)}&gw=${encodeURIComponent(
-    transaction.gateway
-  )}&amt=${transaction.amount}&cur=${encodeURIComponent(
-    transaction.currency
-  )}&rec=${encodeURIComponent(transaction.receiver)}&dt=${encodeURIComponent(
-    transaction.createdAt
-  )}&status=${encodeURIComponent(transaction.status)}`;
+  const banglaQrPayload = useMemo(() => {
+    if (!transaction) return '';
+    const amtStr = transaction.amount.toFixed(2);
+    return `00020101021226580014bd.gov.banglaqr0111${
+      transaction.gateway === 'BKASH' ? '01700000000' : '01800000000'
+    }520448145303050540${amtStr.length}${amtStr}5802BD5914PAYHUB_GATEWAY6005DHAKA62210517${
+      transaction.invoiceNo
+    }6304`;
+  }, [transaction]);
 
-  // Build EMVCo / Bangla QR compatible string
-  const banglaQrPayload = `00020101021226580014bd.gov.banglaqr0111${
-    transaction.gateway === 'BKASH' ? '01700000000' : '01800000000'
-  }520448145303050540${transaction.amount.toFixed(2).length}${transaction.amount.toFixed(
-    2
-  )}5802BD5914PAYHUB_GATEWAY6005DHAKA62210517${transaction.invoiceNo}6304`;
+  const jsonPayload = useMemo(() => {
+    if (!transaction) return '';
+    return JSON.stringify(
+      {
+        issuer: 'PayHub Enterprise Gateway',
+        trxId: transaction.trxId,
+        invoiceNo: transaction.invoiceNo,
+        gateway: transaction.gateway,
+        type: transaction.type,
+        amount: transaction.amount,
+        currency: transaction.currency,
+        receiver: transaction.receiver,
+        sender: transaction.sender,
+        status: transaction.status,
+        completedAt: transaction.createdAt,
+        note: transaction.note || transaction.metadata?.note,
+        idempotencyHash: transaction.idempotencyKey,
+        verificationSig: verificationDigest,
+        complianceStandard: 'SOC2_TYPE2_VERIFIED',
+      },
+      null,
+      2
+    );
+  }, [transaction, verificationDigest]);
 
-  // Build structured JSON
-  const jsonPayload = JSON.stringify(
-    {
-      issuer: 'PayHub Enterprise Gateway',
-      trxId: transaction.trxId,
-      invoiceNo: transaction.invoiceNo,
-      gateway: transaction.gateway,
-      type: transaction.type,
-      amount: transaction.amount,
-      currency: transaction.currency,
-      receiver: transaction.receiver,
-      status: transaction.status,
-      completedAt: transaction.createdAt,
-      idempotencyHash: transaction.idempotencyKey,
-      complianceStandard: 'SOC2_TYPE2_VERIFIED',
-    },
-    null,
-    2
-  );
-
-  // Generate QR code data URL whenever transaction or format changes
+  // Generate QR code data URL whenever transaction or format changes (called unconditionally before early return)
   useEffect(() => {
+    if (!isOpen || !transaction) return;
+
     let payloadToEncode = verificationUrl;
     if (qrFormat === 'BANGLA_QR') {
       payloadToEncode = banglaQrPayload;
@@ -102,7 +111,9 @@ export const TransactionQrModal: React.FC<Props> = ({
     })
       .then((url) => setQrDataUrl(url))
       .catch((err) => console.error('Failed to generate QR code', err));
-  }, [transaction, qrFormat, verificationUrl, banglaQrPayload, jsonPayload]);
+  }, [isOpen, transaction, qrFormat, verificationUrl, banglaQrPayload, jsonPayload]);
+
+  if (!isOpen || !transaction) return null;
 
   const handleCopyLink = () => {
     navigator.clipboard.writeText(verificationUrl);
@@ -114,7 +125,7 @@ export const TransactionQrModal: React.FC<Props> = ({
     if (navigator.share) {
       try {
         await navigator.share({
-          title: `Payment Receipt: ${transaction.invoiceNo}`,
+          title: `Verify PayHub Receipt: ${transaction.invoiceNo}`,
           text: `PayHub Verified Receipt: ${transaction.amount} ${transaction.currency} (${transaction.gateway} - ${transaction.trxId})`,
           url: verificationUrl,
         });
@@ -128,10 +139,24 @@ export const TransactionQrModal: React.FC<Props> = ({
     if (!qrDataUrl) return;
     const a = document.createElement('a');
     a.href = qrDataUrl;
-    a.download = `PayHub_QR_Receipt_${transaction.invoiceNo}_${transaction.trxId}.png`;
+    a.download = `PayHub_QR_Verify_${transaction.invoiceNo}_${transaction.trxId}.png`;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
+  };
+
+  const handleOpenVerificationRedirect = () => {
+    if (onOpenVerificationView) {
+      onClose();
+      onOpenVerificationView(transaction, verificationUrl);
+    } else if (typeof window !== 'undefined') {
+      onClose();
+      window.dispatchEvent(
+        new CustomEvent('payhub:open-verify', {
+          detail: { transaction, url: verificationUrl },
+        })
+      );
+    }
   };
 
   const handlePrint = () => {
@@ -157,7 +182,7 @@ export const TransactionQrModal: React.FC<Props> = ({
             </div>
             <div>
               <h3 className="text-sm font-bold text-white flex items-center gap-2">
-                <span>{lang === 'bn' ? 'ডিজিটাল কিউআর রসিদ' : 'Digital QR Code Receipt'}</span>
+                <span>{lang === 'bn' ? 'ডিজিটাল কিউআর ভেরিফিকেশন কোড' : 'Transaction Verification QR Code'}</span>
               </h3>
               <p className="text-[11px] text-slate-400 font-mono">
                 {transaction.invoiceNo} &bull; {transaction.trxId}
@@ -197,13 +222,13 @@ export const TransactionQrModal: React.FC<Props> = ({
               }`}
             >
               <Eye className="w-3.5 h-3.5" />
-              <span>{lang === 'bn' ? 'গ্রাহকের রসিদ দর্শন' : 'Scanned Receipt View'}</span>
+              <span>{lang === 'bn' ? 'গ্রাহকের রসিদ দর্শন' : 'Scanned View Preview'}</span>
             </button>
           </div>
 
           <span className="text-[10px] text-emerald-400 flex items-center gap-1 font-mono">
             <ShieldCheck className="w-3 h-3" />
-            <span>Cryptographically Verified</span>
+            <span>{verificationDigest}</span>
           </span>
         </div>
 
@@ -222,7 +247,7 @@ export const TransactionQrModal: React.FC<Props> = ({
                       : 'text-slate-400 hover:text-white'
                   }`}
                 >
-                  {lang === 'bn' ? 'অনলাইন লিংক' : 'Web Voucher URL'}
+                  {lang === 'bn' ? 'ভেরিফিকেশন লিংক' : 'Verify Redirect URL'}
                 </button>
                 <button
                   type="button"
@@ -277,7 +302,7 @@ export const TransactionQrModal: React.FC<Props> = ({
                     >
                       {transaction.gateway}
                     </span>
-                    <span className="text-xs font-bold text-slate-800">PayHub E-Receipt</span>
+                    <span className="text-xs font-bold text-slate-800">PayHub Verify QR</span>
                   </div>
 
                   <span className="text-[11px] font-mono text-emerald-700 font-bold bg-emerald-100 px-2 py-0.5 rounded-full flex items-center gap-1">
@@ -291,7 +316,7 @@ export const TransactionQrModal: React.FC<Props> = ({
                   {qrDataUrl ? (
                     <img
                       src={qrDataUrl}
-                      alt="Payment QR Code"
+                      alt="Payment Verification QR Code"
                       className="w-48 h-48 sm:w-56 sm:h-56 object-contain rounded-lg"
                     />
                   ) : (
@@ -300,16 +325,20 @@ export const TransactionQrModal: React.FC<Props> = ({
                     </div>
                   )}
 
-                  <div className="text-[11px] text-slate-500 mt-2 flex items-center gap-1">
+                  <div className="text-[11px] text-slate-600 mt-2 flex items-center gap-1 font-medium">
                     <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
-                    <span>Point mobile camera to scan and verify voucher</span>
+                    <span>
+                      {lang === 'bn'
+                        ? 'মোবাইল দিয়ে স্ক্যান করলেই অটো-ফিলড ভেরিফিকেশন পেজ খুলবে'
+                        : 'Scan with mobile camera to open pre-filled verification view'}
+                    </span>
                   </div>
                 </div>
 
                 {/* Amount & Beneficiary */}
                 <div className="space-y-1">
                   <div className="text-xs text-slate-500 uppercase tracking-wider font-semibold">
-                    Disbursed Amount
+                    {transaction.type === 'PAYMENT_RECEIVED' ? 'Collected Amount' : 'Disbursed Amount'}
                   </div>
                   <div className="text-2xl font-black text-slate-900 font-mono">
                     {transaction.currency === 'BDT' ? '৳' : transaction.currency}{' '}
@@ -338,16 +367,39 @@ export const TransactionQrModal: React.FC<Props> = ({
                     </span>
                   </div>
                   <div className="text-right">
-                    <span className="text-slate-500 block">Date & Time:</span>
-                    <span className="font-mono text-slate-700 block">
-                      {new Date(transaction.createdAt).toLocaleDateString([], {
-                        month: 'short',
-                        day: 'numeric',
-                        year: 'numeric',
-                      })}
+                    <span className="text-slate-500 block">Verify Token:</span>
+                    <span className="font-mono font-semibold text-indigo-700 block truncate">
+                      {verificationDigest}
                     </span>
                   </div>
                 </div>
+              </div>
+
+              {/* Direct Pre-Filled Verification Redirect CTA */}
+              <div className="p-3.5 rounded-2xl bg-indigo-950/60 border border-indigo-700/60 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+                <div className="text-xs space-y-0.5">
+                  <div className="font-bold text-indigo-200 flex items-center gap-1.5">
+                    <ScanLine className="w-3.5 h-3.5 text-indigo-400" />
+                    <span>
+                      {lang === 'bn'
+                        ? 'সরাসরি প্রি-ফিল্ড ভেরিফিকেশন ভিউ টেস্ট করুন'
+                        : 'Test Scan Redirect In-App'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    {lang === 'bn'
+                      ? 'এই ট্রানজ্যাকশনের সব তথ্য সহ ভেরিফিকেশন পেজে যান।'
+                      : 'Redirects to the pre-filled Transaction Verification view with signature & ledger checks.'}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenVerificationRedirect}
+                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition shadow-md cursor-pointer shrink-0"
+                >
+                  <span>{lang === 'bn' ? 'ভেরিফিকেশন পেজ খুলুন' : 'Open Verify View'}</span>
+                  <ArrowUpRight className="w-3.5 h-3.5" />
+                </button>
               </div>
             </>
           ) : (
@@ -357,9 +409,9 @@ export const TransactionQrModal: React.FC<Props> = ({
                 <div className="w-12 h-12 rounded-2xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mx-auto mb-2">
                   <CheckCircle2 className="w-7 h-7" />
                 </div>
-                <h4 className="text-sm font-bold text-white">Payment Verified Authenticated</h4>
+                <h4 className="text-sm font-bold text-white">Pre-Filled Verification Preview</h4>
                 <p className="text-slate-400 text-[11px]">
-                  Official electronic payment receipt verified by PayHub Gateway.
+                  Scanning this QR redirects the user here with all fields auto-populated and verified.
                 </p>
               </div>
 
@@ -394,10 +446,8 @@ export const TransactionQrModal: React.FC<Props> = ({
                   </span>
                 </div>
                 <div className="flex justify-between py-1.5">
-                  <span className="text-slate-400">Digital Signature:</span>
-                  <span className="font-mono text-indigo-400 truncate max-w-[170px]">
-                    SHA256:{transaction.idempotencyKey.slice(0, 16)}...
-                  </span>
+                  <span className="text-slate-400">Verification Token:</span>
+                  <span className="font-mono text-indigo-400">{verificationDigest}</span>
                 </div>
               </div>
 
@@ -407,10 +457,11 @@ export const TransactionQrModal: React.FC<Props> = ({
                   <span>Verified with Gateway Ledger</span>
                 </div>
                 <button
-                  onClick={handleCopyLink}
-                  className="text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer"
+                  onClick={handleOpenVerificationRedirect}
+                  className="text-indigo-400 hover:text-indigo-300 font-semibold cursor-pointer flex items-center gap-1"
                 >
-                  {isCopied ? 'Link Copied!' : 'Copy Direct Link'}
+                  <span>Open Full Verify View</span>
+                  <ArrowUpRight className="w-3 h-3" />
                 </button>
               </div>
             </div>
@@ -426,20 +477,20 @@ export const TransactionQrModal: React.FC<Props> = ({
               title="Download QR Code image as PNG"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>{lang === 'bn' ? 'PNG ডাউনলোড' : 'Save Image'}</span>
+              <span>{lang === 'bn' ? 'PNG ডাউনলোড' : 'Save QR PNG'}</span>
             </button>
 
             <button
               onClick={handleCopyLink}
               className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-semibold transition cursor-pointer border border-slate-700"
-              title="Copy shareable link"
+              title="Copy pre-filled verification URL"
             >
               {isCopied ? (
                 <Check className="w-3.5 h-3.5 text-emerald-400" />
               ) : (
                 <Copy className="w-3.5 h-3.5" />
               )}
-              <span>{isCopied ? (lang === 'bn' ? 'কপি হয়েছে' : 'Copied!') : (lang === 'bn' ? 'লিংক কপি' : 'Copy Link')}</span>
+              <span>{isCopied ? (lang === 'bn' ? 'কপি হয়েছে' : 'Copied!') : (lang === 'bn' ? 'লিংক কপি' : 'Copy Verify URL')}</span>
             </button>
 
             <button

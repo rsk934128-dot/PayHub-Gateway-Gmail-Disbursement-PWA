@@ -78,6 +78,67 @@ export const AiAgentChat: React.FC<Props> = ({
     setTimeout(() => setCopiedTrxId(null), 2000);
   };
 
+  const postAgentChat = async (payload: Record<string, any>) => {
+    const maxAttempts = 3;
+    let lastError: Error | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+      try {
+        const response = await fetch('/api/agent/chat', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+
+        const rawText = await response.text();
+        let data: any = null;
+        try {
+          data = rawText ? JSON.parse(rawText) : null;
+        } catch {
+          data = null;
+        }
+
+        if (!response.ok) {
+          const retryable = response.status === 502 || response.status === 503 || response.status === 504;
+          const errMsg = data?.reply || data?.error || `Server error (${response.status})`;
+          if (retryable && attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+            continue;
+          }
+          throw new Error(errMsg);
+        }
+
+        if (!data || typeof data !== 'object') {
+          if (attempt < maxAttempts) {
+            await new Promise((r) => setTimeout(r, 600 * attempt));
+            continue;
+          }
+          throw new Error('Invalid response format from server');
+        }
+
+        return data;
+      } catch (err: any) {
+        lastError = err instanceof Error ? err : new Error('Network error');
+        const isTransient =
+          err?.name === 'AbortError' ||
+          err?.name === 'TypeError' ||
+          /network|fetch|failed|502|503|504/i.test(lastError.message);
+        if (isTransient && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 600 * attempt));
+          continue;
+        }
+        throw lastError;
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+
+    throw lastError || new Error('Unable to reach server');
+  };
+
   const handleSendMessage = async (textToSend?: string) => {
     const text = (textToSend || inputValue).trim();
     if (!text || isLoading) return;
@@ -89,24 +150,22 @@ export const AiAgentChat: React.FC<Props> = ({
       timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     };
 
+    const historySnapshot = messages
+      .filter((m) => m.id !== 'welcome')
+      .map((m) => ({ role: m.role, text: m.text }));
+
     setMessages((prev) => [...prev, userMsg]);
     setInputValue('');
     setIsLoading(true);
 
     try {
-      const response = await fetch('/api/agent/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: text,
-          chatHistory: messages.map((m) => ({ role: m.role, text: m.text })),
-        }),
+      const data = await postAgentChat({
+        message: text,
+        chatHistory: historySnapshot,
       });
 
-      const data = await response.json();
-
       const assistantMsg: ChatMessage = {
-        id: 'msg-' + Date.now() + 1,
+        id: 'msg-' + (Date.now() + 1),
         role: 'assistant',
         text: data.reply || 'Request processed',
         timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -116,15 +175,18 @@ export const AiAgentChat: React.FC<Props> = ({
 
       setMessages((prev) => [...prev, assistantMsg]);
     } catch (err: any) {
+      const detail = err?.message && !/failed to fetch|load failed|network/i.test(err.message)
+        ? ` (${err.message})`
+        : '';
       setMessages((prev) => [
         ...prev,
         {
-          id: 'msg-' + Date.now() + 1,
+          id: 'msg-' + (Date.now() + 1),
           role: 'assistant',
           text:
             lang === 'bn'
-              ? '❌ সার্ভারের সাথে সংযোগে ত্রুটি হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
-              : '❌ Error connecting to server. Please try again.',
+              ? `❌ সার্ভারের সাথে সংযোগে ত্রুটি হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।${detail}`
+              : `❌ Error connecting to server. Please try again.${detail}`,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
         },
       ]);
@@ -136,17 +198,11 @@ export const AiAgentChat: React.FC<Props> = ({
   const handleConfirmPayout = async (pendingData: { receiverPhone: string; amount: number; reason: string }, messageId: string) => {
     setIsLoading(true);
     try {
-      const response = await fetch('/api/agent/chat', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          message: 'CONFIRMED_PAYOUT',
-          confirmedExecution: true,
-          pendingData,
-        }),
+      const data = await postAgentChat({
+        message: 'CONFIRMED_PAYOUT',
+        confirmedExecution: true,
+        pendingData,
       });
-
-      const data = await response.json();
 
       // Create ledger transaction
       if (data.transactionData) {
@@ -187,7 +243,7 @@ export const AiAgentChat: React.FC<Props> = ({
           }
           return m;
         }).concat({
-          id: 'msg-' + Date.now() + 2,
+          id: 'msg-' + (Date.now() + 2),
           role: 'assistant',
           text: data.reply,
           timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
@@ -195,7 +251,18 @@ export const AiAgentChat: React.FC<Props> = ({
         })
       );
     } catch (err: any) {
-      console.error('Confirmation failed:', err);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: 'msg-' + (Date.now() + 2),
+          role: 'assistant',
+          text:
+            lang === 'bn'
+              ? '❌ পেআউট নিশ্চিত করার সময় সার্ভারের সাথে সংযোগ বিচ্ছিন্ন হয়েছে। অনুগ্রহ করে আবার চেষ্টা করুন।'
+              : '❌ Error connecting to server while confirming payout. Please try again.',
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+        },
+      ]);
     } finally {
       setIsLoading(false);
     }
@@ -252,7 +319,7 @@ export const AiAgentChat: React.FC<Props> = ({
                 {lang === 'bn' ? 'PayHub এআই বিকাশ এজেন্ট' : 'PayHub AI bKash Agent'}
               </h3>
               <span className="text-[10px] bg-pink-500/20 text-pink-300 border border-pink-500/30 px-2 py-0.5 rounded-full font-mono">
-                Gemini 3.8 Flash
+                Gemini 4 Hydrogen
               </span>
             </div>
             <p className="text-xs text-slate-400 mt-0.5">

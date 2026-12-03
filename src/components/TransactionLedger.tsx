@@ -23,6 +23,8 @@ import {
   Calculator,
   ShieldCheck,
   QrCode,
+  Radar,
+  Loader2,
 } from 'lucide-react';
 import { Transaction, PaymentGateway, TransactionStatus } from '../types';
 import {
@@ -30,11 +32,15 @@ import {
   exportTransactionsToJson,
   computeLedgerStats,
   calculateGatewayFee,
+  checkPendingTransactionsStatus,
+  bulkCheckSelectedPendingTransactions,
   CsvExportResult,
+  GatewayStatusCheckSummary,
 } from '../services/ledger/ledger.service';
 import { DisbursementChart } from './DisbursementChart';
 import { LedgerSummaryCard } from './LedgerSummaryCard';
 import { TransactionQrModal } from './TransactionQrModal';
+import { InvoiceReceiptModal } from './InvoiceReceiptModal';
 
 interface Props {
   transactions: Transaction[];
@@ -42,6 +48,9 @@ interface Props {
   onRequestSendReceipt: (tx: Transaction) => void;
   onRefresh: () => void;
   lang?: 'en' | 'bn';
+  onOpenInvoice?: (tx: Transaction) => void;
+  userEmail?: string;
+  accessToken?: string | null;
 }
 
 type ExportDateRange = 'ALL' | 'TODAY' | '7DAYS' | 'THIS_MONTH' | 'LAST_MONTH';
@@ -52,6 +61,9 @@ export const TransactionLedger: React.FC<Props> = ({
   onRequestSendReceipt,
   onRefresh,
   lang = 'en',
+  onOpenInvoice,
+  userEmail,
+  accessToken,
 }) => {
   const [search, setSearch] = useState('');
   const [gatewayFilter, setGatewayFilter] = useState<string>('ALL');
@@ -67,11 +79,21 @@ export const TransactionLedger: React.FC<Props> = ({
   // QR Receipt Modal State
   const [qrSelectedTx, setQrSelectedTx] = useState<Transaction | null>(null);
 
+  // Invoice & PDF Receipt Modal State
+  const [invoiceSelectedTx, setInvoiceSelectedTx] = useState<Transaction | null>(null);
+
   // Background 60-Second Auto-Refresh & Polling Service
   const [isAutoRefreshEnabled, setIsAutoRefreshEnabled] = useState(true);
   const [secondsUntilNextPoll, setSecondsUntilNextPoll] = useState(60);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<Date>(() => new Date());
+
+  // Real-Time Payment Gateway Pending Status Check State
+  const [isCheckingPending, setIsCheckingPending] = useState(false);
+  const [checkingTxId, setCheckingTxId] = useState<string | null>(null);
+  const [selectedPendingIds, setSelectedPendingIds] = useState<Set<string>>(() => new Set());
+  const [statusCheckSummary, setStatusCheckSummary] = useState<GatewayStatusCheckSummary | null>(null);
+  const [statusCheckError, setStatusCheckError] = useState<string | null>(null);
 
   const executeRefresh = useCallback(() => {
     setIsRefreshing(true);
@@ -113,6 +135,104 @@ export const TransactionLedger: React.FC<Props> = ({
 
   const stats = useMemo(() => computeLedgerStats(transactions), [transactions]);
 
+  const pendingTransactions = useMemo(
+    () => transactions.filter((tx) => tx.status === 'PENDING'),
+    [transactions]
+  );
+
+  // Prune any selected IDs that are no longer PENDING
+  useEffect(() => {
+    const validPendingIdSet = new Set(pendingTransactions.map((tx) => tx.id));
+    setSelectedPendingIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      prev.forEach((id) => {
+        if (validPendingIdSet.has(id)) next.add(id);
+        else changed = true;
+      });
+      return changed ? next : prev;
+    });
+  }, [pendingTransactions]);
+
+  const selectedPendingTransactions = useMemo(
+    () => pendingTransactions.filter((tx) => selectedPendingIds.has(tx.id)),
+    [pendingTransactions, selectedPendingIds]
+  );
+
+  const togglePendingSelection = useCallback((txId: string) => {
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(txId)) next.delete(txId);
+      else next.add(txId);
+      return next;
+    });
+  }, []);
+
+  const clearPendingSelection = useCallback(() => {
+    setSelectedPendingIds(new Set());
+  }, []);
+
+  const handleCheckPendingStatus = useCallback(
+    async (singleTx?: Transaction) => {
+      const targets = singleTx ? [singleTx] : pendingTransactions;
+      if (targets.length === 0 || isCheckingPending) return;
+
+      setStatusCheckError(null);
+      setIsCheckingPending(true);
+      setCheckingTxId(singleTx ? singleTx.id : null);
+
+      try {
+        const summary = await checkPendingTransactionsStatus(targets, userEmail);
+        onRefresh();
+        setLastRefreshedAt(new Date());
+        setStatusCheckSummary(summary);
+        setTimeout(() => {
+          setStatusCheckSummary(null);
+        }, 7000);
+      } catch (err: any) {
+        setStatusCheckError(err?.message || 'Unable to query gateway status API.');
+        setTimeout(() => {
+          setStatusCheckError(null);
+        }, 5000);
+      } finally {
+        setIsCheckingPending(false);
+        setCheckingTxId(null);
+      }
+    },
+    [pendingTransactions, isCheckingPending, userEmail, onRefresh]
+  );
+
+  const handleBulkCheckSelectedPending = useCallback(async () => {
+    if (selectedPendingTransactions.length === 0 || isCheckingPending) return;
+
+    setStatusCheckError(null);
+    setIsCheckingPending(true);
+    setCheckingTxId(null);
+
+    try {
+      const summary = await bulkCheckSelectedPendingTransactions(
+        selectedPendingTransactions.map((tx) => tx.id),
+        userEmail
+      );
+      clearPendingSelection();
+      onRefresh();
+      setLastRefreshedAt(new Date());
+      setStatusCheckSummary(summary);
+      setTimeout(() => {
+        setStatusCheckSummary(null);
+      }, 7000);
+    } catch (err: any) {
+      setStatusCheckError(err?.message || 'Unable to run batch gateway status check.');
+      setTimeout(() => {
+        setStatusCheckError(null);
+      }, 5000);
+    } finally {
+      setIsCheckingPending(false);
+      setCheckingTxId(null);
+    }
+  }, [selectedPendingTransactions, isCheckingPending, userEmail, clearPendingSelection, onRefresh]);
+
   const filteredTransactions = useMemo(() => {
     return transactions.filter((tx) => {
       // Gateway filter
@@ -133,6 +253,31 @@ export const TransactionLedger: React.FC<Props> = ({
       return true;
     });
   }, [transactions, gatewayFilter, statusFilter, search]);
+
+  const visiblePendingTransactions = useMemo(
+    () => filteredTransactions.filter((tx) => tx.status === 'PENDING'),
+    [filteredTransactions]
+  );
+
+  const areAllVisiblePendingSelected = useMemo(
+    () =>
+      visiblePendingTransactions.length > 0 &&
+      visiblePendingTransactions.every((tx) => selectedPendingIds.has(tx.id)),
+    [visiblePendingTransactions, selectedPendingIds]
+  );
+
+  const toggleSelectAllVisiblePending = useCallback(() => {
+    if (visiblePendingTransactions.length === 0) return;
+    setSelectedPendingIds((prev) => {
+      const next = new Set(prev);
+      if (areAllVisiblePendingSelected) {
+        visiblePendingTransactions.forEach((tx) => next.delete(tx.id));
+      } else {
+        visiblePendingTransactions.forEach((tx) => next.add(tx.id));
+      }
+      return next;
+    });
+  }, [visiblePendingTransactions, areAllVisiblePendingSelected]);
 
   // Direct quick CSV export
   const handleExportCsv = (targetList: Transaction[] = filteredTransactions, customName?: string) => {
@@ -402,6 +547,51 @@ export const TransactionLedger: React.FC<Props> = ({
             </button>
           </div>
 
+          {/* Real-Time Gateway Status Check for Pending Transactions */}
+          <button
+            type="button"
+            onClick={() => handleCheckPendingStatus()}
+            disabled={isCheckingPending || pendingTransactions.length === 0}
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+              pendingTransactions.length > 0
+                ? 'bg-amber-950/70 hover:bg-amber-900/80 border-amber-600/70 text-amber-200 shadow-sm'
+                : 'bg-slate-950 border-slate-700 text-slate-400'
+            }`}
+            title={
+              pendingTransactions.length > 0
+                ? lang === 'bn'
+                  ? `${pendingTransactions.length}টি পেন্ডিং লেনদেনের রিয়েল-টাইম গেটওয়ে স্ট্যাটাস যাচাই করুন`
+                  : `Query bKash, Nagad & Stripe APIs for ${pendingTransactions.length} pending transaction(s)`
+                : lang === 'bn'
+                ? 'যাচাই করার মতো কোনো পেন্ডিং লেনদেন নেই'
+                : 'No pending transactions to verify'
+            }
+          >
+            {isCheckingPending && !checkingTxId ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-300" />
+            ) : (
+              <Radar className={`w-3.5 h-3.5 ${pendingTransactions.length > 0 ? 'text-amber-400' : 'text-slate-500'}`} />
+            )}
+            <span>
+              {isCheckingPending && !checkingTxId
+                ? lang === 'bn'
+                  ? 'যাচাই চলছে...'
+                  : 'Checking Gateways...'
+                : lang === 'bn'
+                ? 'পেন্ডিং স্ট্যাটাস চেক'
+                : 'Check Pending Status'}
+            </span>
+            <span
+              className={`text-[10px] px-1.5 py-0.2 rounded-full font-mono border ${
+                pendingTransactions.length > 0
+                  ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                  : 'bg-slate-800 text-slate-400 border-slate-700'
+              }`}
+            >
+              {pendingTransactions.length}
+            </span>
+          </button>
+
           {/* Manual Refresh */}
           <button
             onClick={executeRefresh}
@@ -464,12 +654,98 @@ export const TransactionLedger: React.FC<Props> = ({
         </div>
       </div>
 
+      {/* Bulk Pending Selection Action Bar */}
+      {selectedPendingTransactions.length > 0 && (
+        <div className="p-3.5 rounded-2xl bg-amber-950/50 border border-amber-600/60 shadow-lg flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-in fade-in">
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <span className="inline-flex items-center justify-center w-6 h-6 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 font-mono font-bold">
+              {selectedPendingTransactions.length}
+            </span>
+            <div>
+              <div className="font-semibold text-amber-100">
+                {lang === 'bn'
+                  ? `${selectedPendingTransactions.length}টি পেন্ডিং লেনদেন ব্যাচ যাচাইয়ের জন্য নির্বাচিত`
+                  : `${selectedPendingTransactions.length} pending transaction(s) selected for batch check`}
+              </div>
+              <div className="text-[11px] font-mono text-amber-300/80">
+                bKash: {selectedPendingTransactions.filter((t) => t.gateway === 'BKASH').length} · Nagad:{' '}
+                {selectedPendingTransactions.filter((t) => t.gateway === 'NAGAD').length} · Stripe:{' '}
+                {selectedPendingTransactions.filter((t) => t.gateway === 'STRIPE').length}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+            {!areAllVisiblePendingSelected && visiblePendingTransactions.length > selectedPendingTransactions.length && (
+              <button
+                type="button"
+                onClick={toggleSelectAllVisiblePending}
+                disabled={isCheckingPending}
+                className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-200 transition cursor-pointer disabled:opacity-50"
+              >
+                {lang === 'bn'
+                  ? `সব পেন্ডিং নির্বাচন (${visiblePendingTransactions.length})`
+                  : `Select All Pending (${visiblePendingTransactions.length})`}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={clearPendingSelection}
+              disabled={isCheckingPending}
+              className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-xs font-medium text-slate-300 transition cursor-pointer disabled:opacity-50"
+            >
+              {lang === 'bn' ? 'নির্বাচন বাতিল' : 'Clear'}
+            </button>
+            <button
+              type="button"
+              onClick={handleBulkCheckSelectedPending}
+              disabled={isCheckingPending}
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shadow-md transition cursor-pointer disabled:opacity-60"
+            >
+              {isCheckingPending && !checkingTxId ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Radar className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {isCheckingPending && !checkingTxId
+                  ? lang === 'bn'
+                    ? 'ব্যাচ যাচাই চলছে...'
+                    : 'Running Batch Check...'
+                  : lang === 'bn'
+                  ? `ব্যাচ স্ট্যাটাস চেক (${selectedPendingTransactions.length})`
+                  : `Batch Check Selected (${selectedPendingTransactions.length})`}
+              </span>
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Transaction Table */}
       <div className="bg-slate-900/80 rounded-2xl border border-slate-800 overflow-hidden shadow-xl">
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-950/80 text-slate-400 font-semibold border-b border-slate-800">
               <tr>
+                <th className="py-3.5 px-3 w-10 text-center">
+                  <input
+                    type="checkbox"
+                    checked={areAllVisiblePendingSelected}
+                    disabled={visiblePendingTransactions.length === 0 || isCheckingPending}
+                    onChange={toggleSelectAllVisiblePending}
+                    className="rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed"
+                    aria-label="Select all visible pending transactions"
+                    title={
+                      visiblePendingTransactions.length > 0
+                        ? lang === 'bn'
+                          ? 'সব পেন্ডিং লেনদেন নির্বাচন/বাতিল করুন'
+                          : `Select or deselect all ${visiblePendingTransactions.length} visible pending transaction(s)`
+                        : lang === 'bn'
+                        ? 'কোনো পেন্ডিং লেনদেন নেই'
+                        : 'No visible pending transactions'
+                    }
+                  />
+                </th>
                 <th className="py-3.5 px-4">{lang === 'bn' ? 'ইনভয়েস ও আইডি' : 'Invoice & TrxID'}</th>
                 <th className="py-3.5 px-4">{lang === 'bn' ? 'গেটওয়ে' : 'Gateway'}</th>
                 <th className="py-3.5 px-4">{lang === 'bn' ? 'প্রাপক / গ্রাহক' : 'Receiver / Account'}</th>
@@ -483,13 +759,40 @@ export const TransactionLedger: React.FC<Props> = ({
             <tbody className="divide-y divide-slate-800/80">
               {filteredTransactions.length === 0 ? (
                 <tr>
-                  <td colSpan={8} className="py-12 text-center text-slate-500">
+                  <td colSpan={9} className="py-12 text-center text-slate-500">
                     {lang === 'bn' ? 'কোনো লেনদেন পাওয়া যায়নি।' : 'No transactions found matching criteria.'}
                   </td>
                 </tr>
               ) : (
-                filteredTransactions.map((tx) => (
-                  <tr key={tx.id} className="hover:bg-slate-800/40 transition">
+                filteredTransactions.map((tx) => {
+                  const isPending = tx.status === 'PENDING';
+                  const isSelected = isPending && selectedPendingIds.has(tx.id);
+                  return (
+                  <tr
+                    key={tx.id}
+                    className={`transition ${
+                      isSelected ? 'bg-amber-950/25 hover:bg-amber-950/35' : 'hover:bg-slate-800/40'
+                    }`}
+                  >
+                    <td className="py-3.5 px-3 text-center">
+                      <input
+                        type="checkbox"
+                        checked={isSelected}
+                        disabled={!isPending || isCheckingPending}
+                        onChange={() => togglePendingSelection(tx.id)}
+                        className="rounded border-slate-600 bg-slate-900 text-amber-500 focus:ring-amber-500 cursor-pointer disabled:opacity-25 disabled:cursor-not-allowed"
+                        aria-label={`Select pending transaction ${tx.trxId}`}
+                        title={
+                          isPending
+                            ? lang === 'bn'
+                              ? 'ব্যাচ স্ট্যাটাস যাচাইয়ের জন্য নির্বাচন করুন'
+                              : 'Select for batch gateway status check'
+                            : lang === 'bn'
+                            ? 'শুধুমাত্র পেন্ডিং লেনদেন নির্বাচনযোগ্য'
+                            : 'Only PENDING transactions can be selected'
+                        }
+                      />
+                    </td>
                     <td className="py-3.5 px-4">
                       <div className="font-semibold text-white">{tx.invoiceNo}</div>
                       <div className="font-mono text-[11px] text-cyan-400">{tx.trxId}</div>
@@ -563,6 +866,36 @@ export const TransactionLedger: React.FC<Props> = ({
                     </td>
                     <td className="py-3.5 px-4 text-right">
                       <div className="flex items-center justify-end gap-1.5">
+                        {tx.status === 'PENDING' && (
+                          <button
+                            type="button"
+                            onClick={() => handleCheckPendingStatus(tx)}
+                            disabled={isCheckingPending}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-950/70 hover:bg-amber-900/80 text-amber-300 hover:text-white border border-amber-700/60 transition cursor-pointer disabled:opacity-50 text-[10px] font-semibold"
+                            title={
+                              lang === 'bn'
+                                ? `${tx.gateway} API থেকে রিয়েল-টাইম স্ট্যাটাস যাচাই করুন`
+                                : `Query ${tx.gateway} API for real-time status`
+                            }
+                          >
+                            {checkingTxId === tx.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Radar className="w-3 h-3" />
+                            )}
+                            <span>{lang === 'bn' ? 'যাচাই' : 'Verify'}</span>
+                          </button>
+                        )}
+                        <button
+                          onClick={() => {
+                            if (onOpenInvoice) onOpenInvoice(tx);
+                            else setInvoiceSelectedTx(tx);
+                          }}
+                          className="p-1.5 rounded-lg bg-emerald-950/60 hover:bg-emerald-900/80 text-emerald-400 hover:text-white border border-emerald-800/50 transition cursor-pointer"
+                          title="Generate official PDF Invoice"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                        </button>
                         <button
                           onClick={() => setQrSelectedTx(tx)}
                           className="p-1.5 rounded-lg bg-indigo-950/60 hover:bg-indigo-900/80 text-indigo-400 hover:text-white border border-indigo-800/50 transition cursor-pointer"
@@ -580,7 +913,8 @@ export const TransactionLedger: React.FC<Props> = ({
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -848,12 +1182,91 @@ export const TransactionLedger: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Gateway Real-Time Status Check Floating Toast */}
+      {statusCheckSummary && (
+        <div className="fixed bottom-6 left-6 z-50 animate-in slide-in-from-bottom-5 fade-in duration-300">
+          <div className="bg-slate-900 border border-amber-500/50 rounded-2xl p-4 shadow-2xl max-w-md flex items-start gap-3 ring-1 ring-amber-500/20">
+            <div className="w-8 h-8 rounded-xl bg-amber-500/20 text-amber-400 flex items-center justify-center shrink-0 border border-amber-500/30">
+              <Radar className="w-4 h-4" />
+            </div>
+            <div className="flex-1 text-xs">
+              <h4 className="font-bold text-white flex items-center justify-between gap-4">
+                <span>
+                  {lang === 'bn'
+                    ? 'গেটওয়ে রিয়েল-টাইম স্ট্যাটাস যাচাই সম্পন্ন'
+                    : 'Gateway Status Verification Complete'}
+                </span>
+                <button
+                  onClick={() => setStatusCheckSummary(null)}
+                  className="text-slate-400 hover:text-white p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </h4>
+              <p className="text-slate-300 text-[11px] mt-1">
+                {lang === 'bn'
+                  ? `${statusCheckSummary.checkedCount}টি পেন্ডিং লেনদেন যাচাই করে ${statusCheckSummary.updatedCount}টি আপডেট করা হয়েছে।`
+                  : `Queried ${statusCheckSummary.checkedCount} pending transaction(s) across payment gateways; ${statusCheckSummary.updatedCount} updated.`}
+              </p>
+              <div className="flex flex-wrap items-center gap-2 mt-2 text-[10px]">
+                {statusCheckSummary.completedCount > 0 && (
+                  <span className="bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded font-semibold">
+                    {statusCheckSummary.completedCount} Completed
+                  </span>
+                )}
+                {statusCheckSummary.stillPendingCount > 0 && (
+                  <span className="bg-amber-950 text-amber-300 border border-amber-800 px-2 py-0.5 rounded font-semibold">
+                    {statusCheckSummary.stillPendingCount} Still Pending
+                  </span>
+                )}
+                {statusCheckSummary.failedCount > 0 && (
+                  <span className="bg-rose-950 text-rose-300 border border-rose-800 px-2 py-0.5 rounded font-semibold">
+                    {statusCheckSummary.failedCount} Failed
+                  </span>
+                )}
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Gateway Status Check Error Toast */}
+      {statusCheckError && (
+        <div className="fixed bottom-6 left-6 z-50 animate-in slide-in-from-bottom-5 fade-in duration-300">
+          <div className="bg-slate-900 border border-rose-500/60 rounded-2xl p-4 shadow-2xl max-w-md flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-rose-400 shrink-0 mt-0.5" />
+            <div className="flex-1 text-xs">
+              <h4 className="font-bold text-white flex items-center justify-between gap-4">
+                <span>{lang === 'bn' ? 'গেটওয়ে যাচাই ব্যর্থ হয়েছে' : 'Gateway Status Query Failed'}</span>
+                <button
+                  onClick={() => setStatusCheckError(null)}
+                  className="text-slate-400 hover:text-white p-0.5 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </h4>
+              <p className="text-rose-300 text-[11px] mt-1">{statusCheckError}</p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* QR Code Receipt Modal */}
       <TransactionQrModal
         isOpen={!!qrSelectedTx}
         onClose={() => setQrSelectedTx(null)}
         transaction={qrSelectedTx}
         lang={lang}
+      />
+
+      {/* Official Invoice & PDF Receipt Generator Modal */}
+      <InvoiceReceiptModal
+        isOpen={!!invoiceSelectedTx}
+        onClose={() => setInvoiceSelectedTx(null)}
+        transaction={invoiceSelectedTx}
+        lang={lang}
+        userEmail={userEmail}
+        accessToken={accessToken}
       />
     </div>
   );

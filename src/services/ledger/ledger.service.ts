@@ -1,4 +1,5 @@
 import { Transaction, PaymentGateway, TransactionStatus } from '../../types';
+import { recordAuditEvent } from '../audit/audit.service';
 
 const STORAGE_KEY = 'payhub_ledger_transactions_v2';
 const IDEMPOTENCY_KEY_CACHE = 'payhub_idempotency_cache';
@@ -245,6 +246,56 @@ const INITIAL_SEED_TRANSACTIONS: Transaction[] = [
     createdAt: new Date(Date.now() - 86400000 * 7 - 3600000 * 5).toISOString(),
     idempotencyKey: 'idemp_str_0915',
     gmailReceiptSent: true,
+  },
+  {
+    id: 'tx-016',
+    trxId: 'BKS9P44W109',
+    invoiceNo: 'INV-2026-0916',
+    gateway: 'BKASH',
+    type: 'DISBURSEMENT',
+    amount: 4800.0,
+    currency: 'BDT',
+    receiver: '01744556677',
+    sender: 'Merchant Account 01700000000',
+    status: 'PENDING',
+    createdAt: new Date(Date.now() - 1000 * 60 * 14).toISOString(),
+    idempotencyKey: 'idemp_bka_0916',
+    gmailReceiptSent: false,
+    gmailRecipient: 'contractor.bd@example.com',
+    metadata: { note: 'Field Agent Payout (Awaiting Settlement)', paymentID: 'TRBKS9P44W109' },
+  },
+  {
+    id: 'tx-017',
+    trxId: 'NGD7P91Q204',
+    invoiceNo: 'INV-2026-0917',
+    gateway: 'NAGAD',
+    type: 'DISBURSEMENT',
+    amount: 7600.0,
+    currency: 'BDT',
+    receiver: '01822334455',
+    sender: 'Merchant Account 01899990001',
+    status: 'PENDING',
+    createdAt: new Date(Date.now() - 1000 * 60 * 9).toISOString(),
+    idempotencyKey: 'idemp_ngd_0917',
+    gmailReceiptSent: false,
+    metadata: { note: 'Regional Distributor Settlement' },
+  },
+  {
+    id: 'tx-018',
+    trxId: 'pi_3PqPending8821',
+    invoiceNo: 'INV-2026-0918',
+    gateway: 'STRIPE',
+    type: 'PAYMENT_RECEIVED',
+    amount: 195.0,
+    currency: 'USD',
+    receiver: 'PayHub Merchant Stripe',
+    sender: 'finance@nordic-labs.io',
+    status: 'PENDING',
+    createdAt: new Date(Date.now() - 1000 * 60 * 5).toISOString(),
+    idempotencyKey: 'idemp_str_0918',
+    gmailReceiptSent: false,
+    gmailRecipient: 'finance@nordic-labs.io',
+    metadata: { note: 'International API Retainer' },
   },
 ];
 
@@ -571,3 +622,180 @@ export function computeLedgerStats(transactions: Transaction[]): LedgerStats {
     gatewayDistribution,
   };
 }
+
+export interface GatewayStatusCheckResult {
+  id: string;
+  trxId: string;
+  gateway: PaymentGateway;
+  previousStatus: TransactionStatus;
+  resolvedStatus: TransactionStatus;
+  changed: boolean;
+  gatewayMode: 'LIVE_API' | 'WEBHOOK_RECONCILED' | 'SANDBOX_API';
+  gatewayEndpoint: string;
+  gatewayResponseCode: string;
+  gatewayMessage: string;
+  rawGatewayStatus: string;
+  checkedAt: string;
+}
+
+export interface GatewayStatusCheckSummary {
+  checkedCount: number;
+  updatedCount: number;
+  completedCount: number;
+  failedCount: number;
+  stillPendingCount: number;
+  checkedAt: string;
+  results: GatewayStatusCheckResult[];
+}
+
+/**
+ * Queries payment gateway APIs via the backend proxy for the real-time status
+ * of pending transactions and updates the local ledger + audit trail.
+ */
+export async function checkPendingTransactionsStatus(
+  pendingTransactions: Transaction[],
+  userEmail?: string
+): Promise<GatewayStatusCheckSummary> {
+  if (pendingTransactions.length === 0) {
+    return {
+      checkedCount: 0,
+      updatedCount: 0,
+      completedCount: 0,
+      failedCount: 0,
+      stillPendingCount: 0,
+      checkedAt: new Date().toISOString(),
+      results: [],
+    };
+  }
+
+  const batch = pendingTransactions.slice(0, 50);
+  const payload = JSON.stringify({
+    transactions: batch.map((tx) => ({
+      id: tx.id,
+      trxId: tx.trxId,
+      invoiceNo: tx.invoiceNo,
+      gateway: tx.gateway,
+      amount: tx.amount,
+      currency: tx.currency,
+      status: tx.status,
+      metadata: tx.metadata,
+    })),
+  });
+
+  let data: any = null;
+  let responseOk = false;
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await fetch('/api/gateways/check-status', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+      });
+
+      const rawText = await response.text();
+      try {
+        data = rawText ? JSON.parse(rawText) : null;
+      } catch {
+        data = null;
+      }
+
+      responseOk = response.ok;
+      if (!response.ok && (response.status === 502 || response.status === 503 || response.status === 504) && attempt === 1) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      break;
+    } catch (err) {
+      if (attempt === 1) {
+        await new Promise((r) => setTimeout(r, 600));
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!responseOk || !data?.success) {
+    throw new Error(data?.error || 'Failed to query payment gateway status API');
+  }
+
+  const results = (data.results || []) as GatewayStatusCheckResult[];
+  const txMap = new Map(batch.map((t) => [t.id, t]));
+
+  for (const res of results) {
+    const existing = txMap.get(res.id);
+    if (!existing) continue;
+
+    updateTransaction(res.id, {
+      status: res.resolvedStatus,
+      metadata: {
+        ...(existing.metadata || {}),
+        lastGatewayCheckAt: res.checkedAt,
+        gatewayMode: res.gatewayMode,
+        gatewayResponseCode: res.gatewayResponseCode,
+        gatewayMessage: res.gatewayMessage,
+        rawGatewayStatus: res.rawGatewayStatus,
+      },
+    });
+
+    if (res.changed) {
+      recordAuditEvent({
+        category: 'DISBURSEMENT',
+        action: 'GATEWAY_REALTIME_STATUS_SYNC',
+        status: res.resolvedStatus === 'FAILED' ? 'FAILED' : 'SUCCESS',
+        severity: res.resolvedStatus === 'FAILED' ? 'WARNING' : 'INFO',
+        targetResource: `${res.gateway}:${res.trxId}`,
+        actor: {
+          email: userEmail || 'ledger-operator@payhub.internal',
+          role: 'FINANCE_OPERATOR',
+        },
+        previousState: { status: res.previousStatus },
+        newState: { status: res.resolvedStatus, rawGatewayStatus: res.rawGatewayStatus },
+        details: {
+          invoiceNo: existing.invoiceNo,
+          gatewayMode: res.gatewayMode,
+          gatewayEndpoint: res.gatewayEndpoint,
+          gatewayResponseCode: res.gatewayResponseCode,
+          gatewayMessage: res.gatewayMessage,
+        },
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    checkedCount: data.checkedCount ?? results.length,
+    updatedCount: data.updatedCount ?? results.filter((r) => r.changed).length,
+    completedCount: data.completedCount ?? 0,
+    failedCount: data.failedCount ?? 0,
+    stillPendingCount: data.stillPendingCount ?? 0,
+    checkedAt: data.checkedAt || new Date().toISOString(),
+    results,
+  };
+}
+
+/**
+ * Selects multiple pending transactions by ID and triggers a single batch
+ * API request to verify their real-time status from the payment gateways.
+ */
+export async function bulkCheckSelectedPendingTransactions(
+  selectedIds: string[] | Set<string>,
+  userEmail?: string
+): Promise<GatewayStatusCheckSummary> {
+  const idSet = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
+  if (idSet.size === 0) {
+    throw new Error('Select at least one pending transaction to check.');
+  }
+
+  const allTransactions = getTransactions();
+  const targetPending = allTransactions.filter(
+    (tx) => idSet.has(tx.id) && tx.status === 'PENDING'
+  );
+
+  if (targetPending.length === 0) {
+    throw new Error('None of the selected transactions are currently in PENDING status.');
+  }
+
+  return checkPendingTransactionsStatus(targetPending, userEmail);
+}
+
+

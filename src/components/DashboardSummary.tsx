@@ -40,6 +40,7 @@ import {
 } from 'lucide-react';
 import { Transaction, PaymentGateway } from '../types';
 import { TransactionQrModal } from './TransactionQrModal';
+import { ThirtyDayGatewayPerformanceWidget } from './ThirtyDayGatewayPerformanceWidget';
 
 interface Props {
   transactions: Transaction[];
@@ -954,6 +955,14 @@ export const DashboardSummary: React.FC<Props> = ({
           )}
         </div>
       )}
+
+      {/* 30-Day Transaction Volume & Gateway Success Rates Recharts Widget */}
+      <ThirtyDayGatewayPerformanceWidget
+        transactions={transactions}
+        lang={lang}
+        theme={theme}
+        onNavigateTab={onNavigateTab}
+      />
 
       {/* Gateway Volume Distribution & Share Cards */}
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
